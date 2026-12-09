@@ -1,0 +1,244 @@
+use crate::auth::{NodeIdentity, RevocationList, can_sign_blocks};
+use crate::model::{Block, BlockHeader, ChainError, Transaction};
+
+#[derive(Debug, Clone)]
+pub struct Blockchain {
+    trusted_ca_id: String,
+    blocks: Vec<Block>,
+}
+
+impl Blockchain {
+    pub fn new(trusted_ca_id: impl Into<String>, genesis: Block) -> Result<Self, ChainError> {
+        let chain = Self {
+            trusted_ca_id: trusted_ca_id.into(),
+            blocks: vec![genesis],
+        };
+        chain.validate_basic()?;
+        Ok(chain)
+    }
+
+    pub fn trusted_ca_id(&self) -> &str {
+        &self.trusted_ca_id
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    pub fn tip(&self) -> &Block {
+        // Safe because constructor enforces non-empty chain.
+        &self.blocks[self.blocks.len() - 1]
+    }
+
+    pub fn height(&self) -> u64 {
+        self.tip().header.index
+    }
+
+    pub fn validate_basic(&self) -> Result<(), ChainError> {
+        let Some(genesis) = self.blocks.first() else {
+            return Err(ChainError::EmptyChain);
+        };
+        if genesis.header.index != 0 {
+            return Err(ChainError::InvalidGenesisIndex);
+        }
+        if genesis.header.prev_hash != "GENESIS" {
+            return Err(ChainError::InvalidGenesisPrevHash);
+        }
+        self.validate_block_standalone(genesis)?;
+
+        for window in self.blocks.windows(2) {
+            let prev = &window[0];
+            let current = &window[1];
+            self.validate_block_link(prev, current)?;
+            self.validate_block_standalone(current)?;
+        }
+        Ok(())
+    }
+
+    fn validate_block_standalone(&self, block: &Block) -> Result<(), ChainError> {
+        if block.proposer_signature.trim().is_empty() {
+            return Err(ChainError::MissingProposerSignature {
+                index: block.header.index,
+            });
+        }
+
+        let expected_hash = Block::calculate_hash(&block.header);
+        if block.hash != expected_hash {
+            return Err(ChainError::InvalidHash {
+                index: block.header.index,
+            });
+        }
+
+        let expected_tx_root = Block::calculate_tx_root(&block.transactions);
+        if block.header.tx_root != expected_tx_root {
+            return Err(ChainError::InvalidTxRoot {
+                index: block.header.index,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn validate_block_link(&self, prev: &Block, current: &Block) -> Result<(), ChainError> {
+        let expected_index = prev.header.index + 1;
+        if current.header.index != expected_index {
+            return Err(ChainError::InvalidBlockIndex {
+                expected: expected_index,
+                actual: current.header.index,
+            });
+        }
+        if current.header.prev_hash != prev.hash {
+            return Err(ChainError::InvalidPrevHash {
+                index: current.header.index,
+            });
+        }
+        Ok(())
+    }
+
+    /// Appends a block after authorization and structural validation.
+    pub fn append_block(
+        &mut self,
+        block: Block,
+        proposer: &NodeIdentity,
+        revocations: &RevocationList,
+        now: u64,
+    ) -> Result<(), ChainError> {
+        can_sign_blocks(proposer, &self.trusted_ca_id, revocations, now).map_err(|e| {
+            ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+
+        if proposer.node_id != block.header.proposer_node_id {
+            return Err(ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: "proposer identity does not match block header".to_string(),
+            });
+        }
+
+        let prev = self.tip();
+        self.validate_block_link(prev, &block)?;
+        self.validate_block_standalone(&block)?;
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    pub fn build_next_block(
+        &self,
+        timestamp: u64,
+        proposer_node_id: impl Into<String>,
+        transactions: Vec<Transaction>,
+        proposer_signature: impl Into<String>,
+        nonce: u64,
+    ) -> Block {
+        let proposer_node_id = proposer_node_id.into();
+        let header = BlockHeader {
+            index: self.tip().header.index + 1,
+            prev_hash: self.tip().hash.clone(),
+            timestamp,
+            tx_root: Block::calculate_tx_root(&transactions),
+            proposer_node_id,
+            nonce,
+        };
+        Block::new(header, transactions, proposer_signature)
+    }
+}
+
+pub fn make_genesis_block(timestamp: u64, proposer_node_id: impl Into<String>) -> Block {
+    let proposer_node_id = proposer_node_id.into();
+    let transactions: Vec<Transaction> = Vec::new();
+    let header = BlockHeader {
+        index: 0,
+        prev_hash: "GENESIS".to_string(),
+        timestamp,
+        tx_root: Block::calculate_tx_root(&transactions),
+        proposer_node_id,
+        nonce: 0,
+    };
+    // Genesis is bootstrapped by the system in this MVP.
+    Block::new(header, transactions, "GENESIS-SYSTEM-SIGNATURE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{NodeCertificate, NodeRole, RevocationRecord};
+
+    fn trusted_ca() -> &'static str {
+        "local-ca"
+    }
+
+    fn identity(node_id: &str, serial: &str) -> NodeIdentity {
+        NodeIdentity {
+            node_id: node_id.to_string(),
+            role: NodeRole::AuthorizedValidator,
+            certificate: Some(NodeCertificate {
+                node_id: node_id.to_string(),
+                issuer_ca_id: trusted_ca().to_string(),
+                serial: serial.to_string(),
+                not_before: 100,
+                not_after: 200,
+                ca_signature: format!("CA-SIG:{}:{}:test", trusted_ca(), node_id),
+            }),
+        }
+    }
+
+    #[test]
+    fn genesis_chain_is_valid() {
+        let genesis = make_genesis_block(100, "node-1");
+        let chain = Blockchain::new(trusted_ca(), genesis).expect("genesis should be valid");
+        assert_eq!(chain.height(), 0);
+        assert_eq!(chain.blocks().len(), 1);
+    }
+
+    #[test]
+    fn authorized_node_can_append_block() {
+        let node = identity("node-1", "s1");
+        let revocations = RevocationList::new();
+        let genesis = make_genesis_block(100, &node.node_id);
+        let mut chain = Blockchain::new(trusted_ca(), genesis).unwrap();
+
+        let tx = Transaction::new("tx-1", "alice", "bob", 10, 1, "sig");
+        let block = chain.build_next_block(110, &node.node_id, vec![tx], "sig-node-1", 0);
+        chain.append_block(block, &node, &revocations, 150).unwrap();
+
+        assert_eq!(chain.height(), 1);
+        assert_eq!(chain.tip().header.index, 1);
+    }
+
+    #[test]
+    fn revoked_node_cannot_append_block() {
+        let node = identity("node-1", "s1");
+        let mut revocations = RevocationList::new();
+        revocations.revoke(RevocationRecord {
+            serial: "s1".to_string(),
+            revoked_at: 120,
+            reason: "key compromise".to_string(),
+        });
+
+        let genesis = make_genesis_block(100, &node.node_id);
+        let mut chain = Blockchain::new(trusted_ca(), genesis).unwrap();
+        let block = chain.build_next_block(130, &node.node_id, vec![], "sig-node-1", 0);
+        let err = chain
+            .append_block(block, &node, &revocations, 150)
+            .unwrap_err();
+
+        assert!(matches!(err, ChainError::UnauthorizedProposer { .. }));
+    }
+
+    #[test]
+    fn tampered_block_hash_is_rejected() {
+        let node = identity("node-1", "s1");
+        let revocations = RevocationList::new();
+        let genesis = make_genesis_block(100, &node.node_id);
+        let mut chain = Blockchain::new(trusted_ca(), genesis).unwrap();
+        let mut block = chain.build_next_block(110, &node.node_id, vec![], "sig-node-1", 0);
+        block.hash = "deadbeef".to_string();
+
+        let err = chain
+            .append_block(block, &node, &revocations, 150)
+            .unwrap_err();
+        assert!(matches!(err, ChainError::InvalidHash { index: 1 }));
+    }
+}
