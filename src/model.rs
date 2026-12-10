@@ -1,10 +1,14 @@
 ﻿use crate::auth::{NodeCertificate, NodeRole};
-use crate::crypto::sha256_hex_str;
+use crate::crypto::{canonical_payload, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 
 pub fn hash_hex(input: &str) -> String {
-    sha256_hex_str(input)
+    sha256_hex(input.as_bytes())
+}
+
+pub fn hash_hex_bytes(input: &[u8]) -> String {
+    sha256_hex(input)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,10 +42,17 @@ impl Transaction {
         }
     }
 
-    pub fn payload_for_hash(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.id, self.from, self.to, self.amount, self.nonce, self.signature
+    pub fn payload_for_hash(&self) -> Vec<u8> {
+        canonical_payload(
+            b"creamchain/transaction/v1",
+            &[
+                self.id.as_bytes().to_vec(),
+                self.from.as_bytes().to_vec(),
+                self.to.as_bytes().to_vec(),
+                self.amount.to_be_bytes().to_vec(),
+                self.nonce.to_be_bytes().to_vec(),
+                self.signature.as_bytes().to_vec(),
+            ],
         )
     }
 }
@@ -58,16 +69,18 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
-    pub fn payload_for_hash(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}|{}",
-            self.index,
-            self.prev_hash,
-            self.timestamp,
-            self.tx_root,
-            self.proposer_node_id,
-            self.proposer_public_key,
-            self.nonce
+    pub fn payload_for_hash(&self) -> Vec<u8> {
+        canonical_payload(
+            b"creamchain/block-header/v1",
+            &[
+                self.index.to_be_bytes().to_vec(),
+                self.prev_hash.as_bytes().to_vec(),
+                self.timestamp.to_be_bytes().to_vec(),
+                self.tx_root.as_bytes().to_vec(),
+                self.proposer_node_id.as_bytes().to_vec(),
+                self.proposer_public_key.as_bytes().to_vec(),
+                self.nonce.to_be_bytes().to_vec(),
+            ],
         )
     }
 }
@@ -85,23 +98,19 @@ pub struct Block {
 
 impl Block {
     pub fn calculate_hash(header: &BlockHeader) -> String {
-        hash_hex(&header.payload_for_hash())
+        hash_hex_bytes(&header.payload_for_hash())
     }
 
     pub fn calculate_tx_root(transactions: &[Transaction]) -> String {
-        if transactions.is_empty() {
-            return hash_hex("EMPTY_TX_ROOT");
-        }
-        let joined = transactions
+        let payloads = transactions
             .iter()
             .map(Transaction::payload_for_hash)
-            .collect::<Vec<_>>()
-            .join(";");
-        hash_hex(&joined)
+            .collect::<Vec<_>>();
+        sha256_hex(&canonical_payload(b"creamchain/tx-root/v1", &payloads))
     }
 
     pub fn signing_payload(header: &BlockHeader) -> Vec<u8> {
-        header.payload_for_hash().into_bytes()
+        header.payload_for_hash()
     }
 
     pub fn new_signed(

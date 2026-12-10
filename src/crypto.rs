@@ -38,6 +38,21 @@ pub fn sha256_hex_str(input: &str) -> String {
     sha256_hex(input.as_bytes())
 }
 
+/// Encode the domain and each field as an eight-byte big-endian length followed by bytes.
+pub(crate) fn canonical_payload(domain: &[u8], fields: &[Vec<u8>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    append_canonical_field(&mut payload, domain);
+    for field in fields {
+        append_canonical_field(&mut payload, field);
+    }
+    payload
+}
+
+fn append_canonical_field(payload: &mut Vec<u8>, field: &[u8]) {
+    payload.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    payload.extend_from_slice(field);
+}
+
 pub fn random_bytes_32() -> Result<[u8; 32], CryptoError> {
     let mut buf = [0u8; 32];
     getrandom::fill(&mut buf).map_err(|e| CryptoError::Randomness(e.to_string()))?;

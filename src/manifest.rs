@@ -1,4 +1,4 @@
-use crate::crypto::sha256_hex_str;
+use crate::crypto::{canonical_payload, sha256_hex};
 use crate::model::{Block, BlockHeader};
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +38,13 @@ impl NetworkManifest {
 
     pub fn expected_genesis(&self) -> Block {
         let network_nonce = u64::from_str_radix(
-            &sha256_hex_str(&format!("{}|{}", self.network_id, self.chain_id))[..16],
+            &sha256_hex(&canonical_payload(
+                b"creamchain/genesis-nonce/v1",
+                &[
+                    self.network_id.as_bytes().to_vec(),
+                    self.chain_id.as_bytes().to_vec(),
+                ],
+            ))[..16],
             16,
         )
         .expect("sha256 hex prefix must be valid");

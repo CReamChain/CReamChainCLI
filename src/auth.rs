@@ -1,4 +1,4 @@
-use crate::crypto::verify_payload_hex;
+use crate::crypto::{canonical_payload, verify_payload_hex};
 use crate::manifest::MANIFEST_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -32,22 +32,26 @@ pub struct NodeCertificate {
 
 impl NodeCertificate {
     pub fn payload_bytes(&self) -> Vec<u8> {
-        format!(
-            "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
-            self.version,
-            self.network_id,
-            self.chain_id,
-            self.node_id,
-            self.role,
-            self.usage,
-            self.algorithm,
-            self.issuer_ca_id,
-            self.serial,
-            self.not_before,
-            self.not_after,
-            self.node_public_key
+        canonical_payload(
+            b"creamchain/certificate/v1",
+            &[
+                self.version.to_be_bytes().to_vec(),
+                self.network_id.as_bytes().to_vec(),
+                self.chain_id.as_bytes().to_vec(),
+                self.node_id.as_bytes().to_vec(),
+                vec![match self.role {
+                    NodeRole::AuthorizedValidator => 1,
+                    NodeRole::Observer => 2,
+                }],
+                self.usage.as_bytes().to_vec(),
+                self.algorithm.as_bytes().to_vec(),
+                self.issuer_ca_id.as_bytes().to_vec(),
+                self.serial.as_bytes().to_vec(),
+                self.not_before.to_be_bytes().to_vec(),
+                self.not_after.to_be_bytes().to_vec(),
+                self.node_public_key.as_bytes().to_vec(),
+            ],
         )
-        .into_bytes()
     }
 
     pub fn is_time_valid(&self, now: u64) -> bool {
