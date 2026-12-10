@@ -3,7 +3,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -29,7 +29,35 @@ fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
+fn validate_private_key_file(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| at_path(path, e))?;
+    if !metadata.file_type().is_file() {
+        return Err(at_path(
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS private key is not a regular file",
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(at_path(
+                path,
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "TLS private key is accessible by group or other users",
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn load_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
+    validate_private_key_file(path)?;
     let mut reader = BufReader::new(File::open(path).map_err(|e| at_path(path, e))?);
     rustls_pemfile::private_key(&mut reader)
         .map_err(|e| at_path(path, e))?
@@ -159,4 +187,68 @@ pub(crate) fn client_stream(
     connection.complete_io(&mut socket)?;
     socket.remaining()?;
     Ok(StreamOwned::new(connection, socket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn private_key_loader_rejects_directory() {
+        assert_eq!(
+            load_key(&std::env::temp_dir()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(unix)]
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("creamchain_tls_{name}_{nonce}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_accepts_private_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("private");
+        std::fs::write(&path, b"fixture").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_private_key_file(&path).is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_rejects_group_or_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("broad");
+        std::fs::write(&path, b"fixture").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            validate_private_key_file(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_rejects_symlink() {
+        let target = temp_path("target");
+        let link = temp_path("link");
+        std::fs::write(&target, b"fixture").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            validate_private_key_file(&link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_file(target);
+    }
 }
