@@ -181,6 +181,95 @@ fn mtls_loopback_accepts_trusted_peer_and_rejects_bad_credentials() {
 
 #[test]
 #[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn mtls_ca_refresh_persists_signed_list_and_fails_closed() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.issue("server", "serverAuth", "1");
+    fixtures.issue("client", "clientAuth", "2");
+    let file = |name| fixtures.0.join(name);
+    let server_config = tls::server_config(
+        &file("trusted.pem"),
+        &file("server.pem"),
+        &file("server.key"),
+    )
+    .unwrap();
+    let client_config = tls::client_config(
+        &file("trusted.pem"),
+        &file("client.pem"),
+        &file("client.key"),
+    )
+    .unwrap();
+    let source = file("source");
+    let target = file("target");
+    tests::seed_shared_ca(&source, &target);
+    tests::init_validator(&target, "target", "target-cert");
+    let before = storage::load_state(&target).unwrap();
+    let key = crate::crypto::signing_key_from_hex(
+        &fs::read_to_string(storage::ca_key_path(&source)).unwrap(),
+    )
+    .unwrap();
+    let mut revocations = before.revocations.clone();
+    revocations
+        .revoke(crate::RevocationRecord {
+            serial: "other-cert".into(),
+            revoked_at: 150,
+            effective_at_height: 2,
+            reason: "test".into(),
+        })
+        .unwrap();
+    let manifest = &before.manifest;
+    revocations.sign(
+        &manifest.trusted_ca_id,
+        &manifest.network_id,
+        &manifest.chain_id,
+        &key,
+    );
+
+    let response = serialize_json_line(
+        &CaResponse::Revocations {
+            revocations: revocations.clone(),
+        },
+        "CA response",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        for authorized in [false, true] {
+            let (socket, _) = listener.accept().unwrap();
+            let result = handle_ca_client(
+                socket,
+                Arc::clone(&server_config),
+                &response,
+                Instant::now() + NETWORK_TIMEOUT,
+            );
+            assert_eq!(result.is_ok(), authorized, "{result:?}");
+        }
+    });
+    let path = storage::state_path(&target);
+    let initial_bytes = fs::read(&path).unwrap();
+    let refresh = |name| {
+        crate::commands::cmd_refresh_revocations(
+            &target,
+            &address,
+            Arc::clone(&client_config),
+            Some(name),
+        )
+    };
+    assert!(refresh("wrong.test").is_err());
+    assert_eq!(fs::read(&path).unwrap(), initial_bytes);
+    assert!(refresh("server.test").unwrap().contains("sequence 1"));
+    server.join().unwrap();
+    let mut expected = before;
+    expected.revocations = revocations;
+    assert_eq!(storage::load_state(&target).unwrap(), expected);
+    let updated_bytes = fs::read(&path).unwrap();
+    assert!(refresh("server.test").is_err());
+    assert_eq!(fs::read(&path).unwrap(), updated_bytes);
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
 fn mtls_sync_persists_multipage_chain() {
     let fixtures = Fixtures::new();
     fixtures.root("trusted");

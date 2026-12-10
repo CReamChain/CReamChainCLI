@@ -100,6 +100,35 @@ enum Commands {
         #[command(flatten)]
         tls: TlsArgs,
     },
+    /// Serve a signed revocation list over mTLS (no signing key required)
+    CaServe {
+        #[arg(long, default_value = "127.0.0.1:7002")]
+        listen: String,
+        #[arg(long)]
+        revocation_list_file: PathBuf,
+        #[arg(long)]
+        trusted_ca_id: String,
+        /// Application CA Ed25519 public key, hex-encoded (not the TLS CA)
+        #[arg(long)]
+        trusted_ca_public_key: String,
+        #[arg(long, default_value = "creamchain-local")]
+        network_id: String,
+        #[arg(long, default_value = "creamchain-main")]
+        chain_id: String,
+        #[command(flatten)]
+        tls: TlsArgs,
+    },
+    /// Fetch a signed revocation list from a CA service over mTLS
+    RefreshRevocations {
+        /// CA service address (host:port)
+        #[arg(long)]
+        ca_service: String,
+        /// Expected TLS server DNS name or IP SAN (defaults to the host in --ca-service)
+        #[arg(long)]
+        tls_server_name: Option<String>,
+        #[command(flatten)]
+        tls: TlsArgs,
+    },
     /// Add a peer address (host:port)
     PeerAdd {
         #[arg(long)]
@@ -146,11 +175,14 @@ impl TlsArgs {
         }
     }
 
-    fn transport(&self) -> Result<PeerTransport, CommandError> {
+    fn client_config(&self) -> Result<std::sync::Arc<rustls::ClientConfig>, CommandError> {
         let (ca, cert, key) = self.paths()?;
         creamchain_cli::tls::client_config(ca, cert, key)
-            .map(PeerTransport::MutualTls)
             .map_err(|e| CommandError::InvalidInput(format!("TLS configuration: {e}")))
+    }
+
+    fn transport(&self) -> Result<PeerTransport, CommandError> {
+        self.client_config().map(PeerTransport::MutualTls)
     }
 
     fn broadcast(&self, broadcast: bool) -> Result<Option<PeerTransport>, CommandError> {
@@ -257,6 +289,40 @@ fn run(cli: Cli) -> Result<String, CommandError> {
             let (ca, cert, key) = tls.paths()?;
             commands::cmd_serve(&cli.data_dir, &listen, ca, cert, key)
         }
+        Commands::CaServe {
+            listen,
+            revocation_list_file,
+            trusted_ca_id,
+            trusted_ca_public_key,
+            network_id,
+            chain_id,
+            tls,
+        } => {
+            let (ca, cert, key) = tls.paths()?;
+            commands::cmd_ca_serve(
+                creamchain_cli::CaServeArgs {
+                    revocation_list_file: &revocation_list_file,
+                    listen: &listen,
+                    trusted_ca_id: &trusted_ca_id,
+                    trusted_ca_public_key: &trusted_ca_public_key,
+                    network_id: &network_id,
+                    chain_id: &chain_id,
+                },
+                ca,
+                cert,
+                key,
+            )
+        }
+        Commands::RefreshRevocations {
+            ca_service,
+            tls_server_name,
+            tls,
+        } => commands::cmd_refresh_revocations(
+            &cli.data_dir,
+            &ca_service,
+            tls.client_config()?,
+            tls_server_name.as_deref(),
+        ),
         Commands::PeerAdd { addr } => commands::cmd_peer_add(&cli.data_dir, addr),
         Commands::Peers => commands::cmd_peers(&cli.data_dir),
         Commands::Sync {

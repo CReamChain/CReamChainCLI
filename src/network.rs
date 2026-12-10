@@ -8,14 +8,14 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_WORKERS: usize = 8;
 const CLIENT_QUEUE_CAPACITY: usize = 32;
@@ -80,6 +80,23 @@ pub enum PeerTransport {
     Plaintext,
 }
 
+fn tls_server_name(
+    addr: &str,
+    expected_name: Option<&str>,
+) -> Result<ServerName<'static>, CommandError> {
+    let host = expected_name
+        .or_else(|| {
+            addr.rsplit_once(':').map(|(host, _)| {
+                host.strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(host)
+            })
+        })
+        .ok_or_else(|| CommandError::InvalidInput(format!("missing host or port: {addr}")))?;
+    ServerName::try_from(host.to_owned())
+        .map_err(|_| CommandError::InvalidInput(format!("invalid TLS server name: {host}")))
+}
+
 pub fn send_request(
     addr: &str,
     req: &NetRequest,
@@ -93,20 +110,7 @@ pub fn send_request(
     };
     let mut stream: Box<dyn tls::Transport> = match transport {
         PeerTransport::MutualTls(config) => {
-            let host = expected_name
-                .or_else(|| {
-                    addr.rsplit_once(':').map(|(host, _)| {
-                        host.strip_prefix('[')
-                            .and_then(|host| host.strip_suffix(']'))
-                            .unwrap_or(host)
-                    })
-                })
-                .ok_or_else(|| {
-                    CommandError::InvalidInput(format!("missing host or port: {addr}"))
-                })?;
-            let name = ServerName::try_from(host.to_owned()).map_err(|_| {
-                CommandError::InvalidInput(format!("invalid TLS server name: {host}"))
-            })?;
+            let name = tls_server_name(addr, expected_name)?;
             let socket = connect()?;
             Box::new(
                 tls::client_stream(
@@ -357,8 +361,14 @@ impl ConnectionRateLimiter {
     }
 }
 
+#[derive(Clone)]
+enum Service {
+    Node(PathBuf),
+    Ca(Arc<[u8]>),
+}
+
 type ClientJob = (
-    PathBuf,
+    Service,
     TcpStream,
     Option<Arc<rustls::ServerConfig>>,
     SyncSender<()>,
@@ -374,8 +384,17 @@ fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
             receiver.recv()
         };
         match job {
-            Ok((data_dir, stream, config, slot_returner)) => {
-                if let Err(error) = handle_client_transport(&data_dir, stream, config) {
+            Ok((service, stream, config, slot_returner)) => {
+                let result = match service {
+                    Service::Node(data_dir) => handle_client_transport(&data_dir, stream, config),
+                    Service::Ca(response) => handle_ca_client(
+                        stream,
+                        config.expect("CA TLS config"),
+                        &response,
+                        Instant::now() + NETWORK_TIMEOUT,
+                    ),
+                };
+                if let Err(error) = result {
                     eprintln!("connection error: {error}");
                 }
                 let _ = slot_returner.try_send(());
@@ -398,6 +417,14 @@ pub fn serve(
     listen: &str,
     config: Arc<rustls::ServerConfig>,
 ) -> Result<String, CommandError> {
+    serve_service(Service::Node(data_dir.to_path_buf()), listen, config)
+}
+
+fn serve_service(
+    service: Service,
+    listen: &str,
+    config: Arc<rustls::ServerConfig>,
+) -> Result<String, CommandError> {
     let listener = TcpListener::bind(listen)
         .map_err(|e| CommandError::InvalidInput(format!("bind {listen}: {e}")))?;
     let (sender, receiver) = mpsc::sync_channel(CLIENT_QUEUE_CAPACITY);
@@ -409,7 +436,11 @@ pub fn serve(
             .map_err(|error| CommandError::InvalidInput(error.to_string()))?;
     }
     spawn_client_workers(receiver);
-    println!("CReamChain mTLS node listening on {listen}");
+    let name = match &service {
+        Service::Node(_) => "node",
+        Service::Ca(_) => "CA service",
+    };
+    println!("CReamChain mTLS {name} listening on {listen}");
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -431,7 +462,7 @@ pub fn serve(
                 }
                 let slot_returner = slots.clone();
                 if let Err(error) = sender.send((
-                    data_dir.to_path_buf(),
+                    service.clone(),
                     stream,
                     Some(Arc::clone(&config)),
                     slot_returner,
@@ -445,6 +476,91 @@ pub fn serve(
         }
     }
     Ok("server stopped".to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum CaRequest {
+    GetRevocations,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum CaResponse {
+    Revocations {
+        revocations: crate::auth::RevocationList,
+    },
+}
+
+pub(crate) fn serve_ca(
+    listen: &str,
+    config: Arc<rustls::ServerConfig>,
+    revocations: crate::auth::RevocationList,
+) -> Result<String, CommandError> {
+    let response = serialize_json_line(&CaResponse::Revocations { revocations }, "CA response")?;
+    serve_service(Service::Ca(response.into()), listen, config)
+}
+
+fn handle_ca_client(
+    socket: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    response: &[u8],
+    deadline: Instant,
+) -> Result<(), CommandError> {
+    let mut stream = tls::server_stream(socket, config, deadline)
+        .map_err(|e| CommandError::InvalidInput(format!("CA TLS handshake: {e}")))?;
+    let mut line = String::new();
+    read_bounded_line(&mut stream, &mut line, deadline)
+        .map_err(|e| CommandError::InvalidInput(format!("read CA request: {e}")))?;
+    match serde_json::from_str::<CaRequest>(&line) {
+        Ok(CaRequest::GetRevocations) => write_bounded(&mut stream, response, deadline)
+            .map_err(|e| CommandError::InvalidInput(format!("write CA response: {e}"))),
+        Err(_) => Err(CommandError::InvalidInput("invalid CA request".into())),
+    }
+}
+
+pub(crate) fn fetch_revocations(
+    addr: &str,
+    config: Arc<rustls::ClientConfig>,
+    expected_name: Option<&str>,
+) -> Result<crate::auth::RevocationList, CommandError> {
+    let name = tls_server_name(addr, expected_name)?;
+    let deadline = Instant::now() + NETWORK_TIMEOUT;
+    let addresses = addr
+        .to_socket_addrs()
+        .map_err(|e| CommandError::InvalidInput(format!("resolve CA {addr}: {e}")))?;
+    let mut last_error = None;
+    let mut connected = None;
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(socket) => {
+                connected = Some(socket);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let socket = connected.ok_or_else(|| {
+        CommandError::InvalidInput(format!(
+            "connect CA {addr}: {}",
+            last_error.map_or_else(|| "no address before deadline".into(), |e| e.to_string())
+        ))
+    })?;
+    let mut stream = tls::client_stream(socket, config, name, deadline)
+        .map_err(|e| CommandError::InvalidInput(format!("CA TLS handshake with {addr}: {e}")))?;
+    let request = serialize_json_line(&CaRequest::GetRevocations, "CA request")?;
+    write_bounded(&mut stream, &request, deadline)
+        .map_err(|e| CommandError::InvalidInput(format!("write CA request: {e}")))?;
+    let mut line = String::new();
+    read_bounded_line(&mut stream, &mut line, deadline)
+        .map_err(|e| CommandError::InvalidInput(format!("read CA response: {e}")))?;
+    let CaResponse::Revocations { revocations } = serde_json::from_str(&line)
+        .map_err(|e| CommandError::InvalidInput(format!("invalid CA response: {e}")))?;
+    Ok(revocations)
 }
 
 #[cfg(test)]
@@ -1135,10 +1251,20 @@ mod tests {
         let (slots, _available_slots) = mpsc::sync_channel(MAX_ACTIVE_CLIENTS);
         spawn_client_workers(receiver);
         sender
-            .send((PathBuf::from("unused"), first_stream, None, slots.clone()))
+            .send((
+                Service::Node(PathBuf::from("unused")),
+                first_stream,
+                None,
+                slots.clone(),
+            ))
             .unwrap();
         sender
-            .send((PathBuf::from("unused"), second_stream, None, slots.clone()))
+            .send((
+                Service::Node(PathBuf::from("unused")),
+                second_stream,
+                None,
+                slots.clone(),
+            ))
             .unwrap();
 
         let mut second_client = second_client;

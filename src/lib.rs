@@ -14,6 +14,7 @@ pub use auth::{
     RevocationList, RevocationRecord, can_sign_blocks,
 };
 pub use chain::{Blockchain, make_genesis_block};
+pub use commands::CaServeArgs;
 pub use crypto::{CryptoError, sha256_hex_str};
 pub use manifest::NetworkManifest;
 pub use model::{Block, BlockHeader, ChainError, Transaction};

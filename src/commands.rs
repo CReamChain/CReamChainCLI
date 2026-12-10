@@ -350,6 +350,96 @@ pub fn cmd_serve(
         .map_err(|e| CommandError::InvalidInput(format!("TLS configuration: {e}")))?;
     crate::network::serve(data_dir, listen, config)
 }
+
+pub struct CaServeArgs<'a> {
+    pub revocation_list_file: &'a Path,
+    pub listen: &'a str,
+    pub trusted_ca_id: &'a str,
+    pub trusted_ca_public_key: &'a str,
+    pub network_id: &'a str,
+    pub chain_id: &'a str,
+}
+
+fn load_ca_revocations(args: &CaServeArgs<'_>) -> Result<crate::RevocationList, CommandError> {
+    use std::io::Read;
+    let max_bytes = crate::network::MAX_JSON_LINE_BYTES;
+    let mut raw = Vec::new();
+    std::fs::File::open(args.revocation_list_file)
+        .and_then(|file| file.take(max_bytes as u64 + 1).read_to_end(&mut raw))
+        .map_err(StorageError::Io)?;
+    if raw.len() > max_bytes {
+        return Err(CommandError::InvalidInput(
+            "revocation list file exceeds configured byte limit".into(),
+        ));
+    }
+    let revocations: crate::RevocationList =
+        serde_json::from_slice(&raw).map_err(StorageError::Json)?;
+    revocations
+        .verify(
+            args.trusted_ca_id,
+            args.trusted_ca_public_key,
+            args.network_id,
+            args.chain_id,
+        )
+        .map_err(CommandError::InvalidInput)?;
+    Ok(revocations)
+}
+
+pub fn cmd_ca_serve(
+    args: CaServeArgs<'_>,
+    ca: &Path,
+    cert: &Path,
+    key: &Path,
+) -> Result<String, CommandError> {
+    let revocations = load_ca_revocations(&args)?;
+    let config = crate::tls::server_config(ca, cert, key)
+        .map_err(|e| CommandError::InvalidInput(format!("TLS configuration: {e}")))?;
+    crate::network::serve_ca(args.listen, config, revocations)
+}
+
+pub fn cmd_refresh_revocations(
+    data_dir: &Path,
+    addr: &str,
+    config: std::sync::Arc<rustls::ClientConfig>,
+    expected_name: Option<&str>,
+) -> Result<String, CommandError> {
+    let remote = crate::network::fetch_revocations(addr, config, expected_name)?;
+    apply_revocations(data_dir, remote)
+}
+
+fn apply_revocations(
+    data_dir: &Path,
+    remote: crate::RevocationList,
+) -> Result<String, CommandError> {
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
+    remote
+        .verify(
+            &state.manifest.trusted_ca_id,
+            &state.manifest.trusted_ca_public_key,
+            &state.manifest.network_id,
+            &state.manifest.chain_id,
+        )
+        .map_err(CommandError::InvalidInput)?;
+    if !remote.is_successor_of(&state.revocations) {
+        return Err(CommandError::InvalidInput(
+            "CA revocation list is not a successor of local list".into(),
+        ));
+    }
+    if remote == state.revocations {
+        return Ok(format!(
+            "Revocations already at sequence {}",
+            remote.sequence
+        ));
+    }
+    state.blockchain()?.validate_authorized(&remote)?;
+    state.revocations = remote;
+    storage::save_state_unlocked(data_dir, &state)?;
+    Ok(format!(
+        "Revocations refreshed to sequence {}",
+        state.revocations.sequence
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +477,120 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn refresh_only_persists_valid_append_only_lists_that_preserve_history() {
+        use crate::RevocationRecord;
+        let dir = temp_dir("refresh");
+        init_validator(&dir);
+        cmd_propose_block(&dir, 150, 0, true, None).unwrap();
+        let before = storage::load_state(&dir).unwrap();
+        let key = crate::crypto::signing_key_from_hex(
+            &fs::read_to_string(storage::ca_key_path(&dir)).unwrap(),
+        )
+        .unwrap();
+        let sign = |list: &mut crate::RevocationList, network: &str| {
+            list.sign(
+                &before.manifest.trusted_ca_id,
+                network,
+                &before.manifest.chain_id,
+                &key,
+            );
+        };
+        let record = |serial: &str| RevocationRecord {
+            serial: serial.into(),
+            revoked_at: 150,
+            effective_at_height: 1,
+            reason: "test".into(),
+        };
+        let path = storage::state_path(&dir);
+        let original = fs::read(&path).unwrap();
+        let mut next = before.revocations.clone();
+        next.revoke(record("other")).unwrap();
+        assert!(
+            apply_revocations(&dir, next.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("signature")
+        );
+        sign(&mut next, "other-network");
+        assert!(
+            apply_revocations(&dir, next.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("signature")
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        sign(&mut next, &before.manifest.network_id);
+        assert!(
+            apply_revocations(&dir, next.clone())
+                .unwrap()
+                .contains("sequence 1")
+        );
+        let mut expected = before.clone();
+        expected.revocations = next.clone();
+        assert_eq!(storage::load_state(&dir).unwrap(), expected);
+        let updated = fs::read(&path).unwrap();
+        assert!(
+            apply_revocations(&dir, next.clone())
+                .unwrap()
+                .contains("already")
+        );
+
+        let mut conflicting = before.revocations.clone();
+        conflicting.revoke(record("different")).unwrap();
+        conflicting.revoke(record("also-different")).unwrap();
+        sign(&mut conflicting, &before.manifest.network_id);
+        for stale in [before.revocations.clone(), conflicting] {
+            assert!(
+                apply_revocations(&dir, stale)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a successor")
+            );
+        }
+        next.revoke(record("s1")).unwrap();
+        sign(&mut next, &before.manifest.network_id);
+        assert!(matches!(
+            apply_revocations(&dir, next),
+            Err(CommandError::Chain(ChainError::UnauthorizedProposer { .. }))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), updated);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ca_publisher_loads_only_a_verified_bounded_file() {
+        let dir = temp_dir("ca_publish");
+        fs::create_dir(&dir).unwrap();
+        let key = crate::crypto::generate_signing_key().unwrap();
+        let public = crate::crypto::verifying_key_to_hex(&key.verifying_key());
+        let path = dir.join("revocations.json");
+        let args = CaServeArgs {
+            revocation_list_file: &path,
+            listen: "127.0.0.1:0",
+            trusted_ca_id: "ca",
+            trusted_ca_public_key: &public,
+            network_id: "network",
+            chain_id: "chain",
+        };
+        let mut list = crate::RevocationList::new();
+        list.sign("ca", "wrong-network", "chain", &key);
+        fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        assert!(load_ca_revocations(&args).is_err());
+        list.sign("ca", "network", "chain", &key);
+        fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(load_ca_revocations(&args).unwrap(), list);
+        fs::write(&path, vec![b' '; crate::network::MAX_JSON_LINE_BYTES + 1]).unwrap();
+        assert!(
+            load_ca_revocations(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
