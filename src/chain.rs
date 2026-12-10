@@ -56,7 +56,6 @@ impl Blockchain {
         chain_id: impl Into<String>,
         blocks: Vec<Block>,
         revocations: &RevocationList,
-        now: u64,
     ) -> Result<Self, ChainError> {
         let chain = Self::from_blocks(
             trusted_ca_id,
@@ -65,7 +64,7 @@ impl Blockchain {
             chain_id,
             blocks,
         )?;
-        chain.validate_authorized(revocations, now)?;
+        chain.validate_authorized(revocations)?;
         Ok(chain)
     }
 
@@ -162,11 +161,7 @@ impl Blockchain {
         Ok(())
     }
 
-    pub fn validate_authorized(
-        &self,
-        revocations: &RevocationList,
-        now: u64,
-    ) -> Result<(), ChainError> {
+    pub fn validate_authorized(&self, revocations: &RevocationList) -> Result<(), ChainError> {
         for block in self.blocks.iter().skip(1) {
             let certificate = block.proposer_certificate.clone().ok_or(
                 ChainError::MissingProposerCertificate {
@@ -187,7 +182,7 @@ impl Blockchain {
                 &self.chain_id,
                 revocations,
                 BlockAuthorizationContext {
-                    now,
+                    now: block.header.timestamp,
                     height: block.header.index,
                 },
             )
@@ -252,6 +247,12 @@ impl Blockchain {
                 reason: "missing certificate".to_string(),
             });
         };
+        if block.header.timestamp < cert.not_before || block.header.timestamp > cert.not_after {
+            return Err(ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: "block timestamp is outside proposer certificate validity".to_string(),
+            });
+        }
         if cert.node_public_key != block.header.proposer_public_key {
             return Err(ChainError::UnauthorizedProposer {
                 node_id: proposer.node_id.clone(),
@@ -473,6 +474,79 @@ mod tests {
     }
 
     #[test]
+    fn block_timestamp_outside_certificate_validity_is_rejected_on_admission() {
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
+        let header = chain.build_next_block_header(
+            99,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        let error = chain
+            .append_block(block, &node, &RevocationList::new(), 150)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("block timestamp is outside proposer certificate validity")
+        );
+    }
+
+    #[test]
+    fn historical_validation_uses_signed_block_time_after_certificate_expiry() {
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
+        let revocations = RevocationList::new();
+        let header = chain.build_next_block_header(
+            150,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        chain.append_block(block, &node, &revocations, 180).unwrap();
+        let header = chain.build_next_block_header(
+            190,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        let error = chain
+            .append_block(block, &node, &revocations, 201)
+            .unwrap_err();
+        assert!(error.to_string().contains("certificate is expired"));
+        chain.validate_authorized(&revocations).unwrap();
+    }
+
+    #[test]
     fn effective_revocation_height_preserves_prior_blocks() {
         let (ca_id, _ca_pub, ca) = setup_ca();
         let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
@@ -500,7 +574,7 @@ mod tests {
             node.certificate.clone(),
         );
         chain.append_block(block, &node, &revocations, 150).unwrap();
-        chain.validate_authorized(&revocations, 150).unwrap();
+        chain.validate_authorized(&revocations).unwrap();
 
         let header = chain.build_next_block_header(
             120,

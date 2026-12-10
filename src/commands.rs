@@ -2,6 +2,7 @@ use crate::auth::NodeRole;
 use crate::model::{Block, ChainError, Transaction};
 use crate::storage::{self, InitConfig, StorageError};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub enum CommandError {
@@ -48,6 +49,15 @@ impl std::fmt::Display for CommandError {
 }
 
 impl std::error::Error for CommandError {}
+
+fn current_unix_time() -> Result<u64, CommandError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| {
+            CommandError::InvalidInput(format!("system clock is before Unix epoch: {error}"))
+        })?
+        .as_secs())
+}
 impl From<StorageError> for CommandError {
     fn from(value: StorageError) -> Self {
         Self::Storage(value)
@@ -243,7 +253,7 @@ pub fn cmd_propose_block(
     let tx_count = block.transactions.len();
     let block_for_broadcast = block.clone();
 
-    chain.append_block(block, &state.node, &state.revocations, timestamp)?;
+    chain.append_block(block, &state.node, &state.revocations, current_unix_time()?)?;
     let new_height = chain.height();
     let tip_hash = chain.tip().hash.clone();
     state.replace_chain(chain);

@@ -147,7 +147,7 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
         )
         .map_err(StorageError::InvalidState)?;
     chain
-        .validate_authorized(&state.revocations, current_unix_time()?)
+        .validate_authorized(&state.revocations)
         .map_err(StorageError::Chain)?;
     for transaction in &state.mempool {
         transaction.verify_signature().map_err(|error| {

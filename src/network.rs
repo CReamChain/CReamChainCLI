@@ -432,6 +432,7 @@ fn push_block_internal(
     }
 
     // Verify proposer cert + role against local trusted CA and revocations.
+    let admission_time = current_unix_time()?;
     let proposer = NodeIdentity {
         node_id: block.header.proposer_node_id.clone(),
         role: proposer_role,
@@ -446,19 +447,14 @@ fn push_block_internal(
         &state.manifest.chain_id,
         &state.revocations,
         crate::auth::BlockAuthorizationContext {
-            now: current_unix_time()?,
+            now: admission_time,
             height: block.header.index,
         },
     )
     .map_err(|e| CommandError::InvalidInput(format!("proposer not authorized: {e}")))?;
 
     // Append performs structural checks + signature verification + proposer/cert consistency.
-    chain.append_block(
-        block.clone(),
-        &proposer,
-        &state.revocations,
-        current_unix_time()?,
-    )?;
+    chain.append_block(block.clone(), &proposer, &state.revocations, admission_time)?;
     state.replace_chain(chain);
 
     let ids: std::collections::BTreeSet<String> =
@@ -528,7 +524,6 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
         manifest.chain_id.clone(),
         blocks.clone(),
         &revocations,
-        current_unix_time()?,
     )?;
     manifest
         .validate_genesis(
