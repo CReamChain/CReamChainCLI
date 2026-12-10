@@ -4,13 +4,13 @@ use crate::model::{Block, Transaction};
 use crate::storage::{self, NodeState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
 const MAX_BLOCK_TRANSACTIONS: usize = 10_000;
@@ -87,24 +87,40 @@ pub fn send_request(addr: &str, req: &NetRequest) -> Result<NetResponse, Command
     stream
         .flush()
         .map_err(|e| CommandError::InvalidInput(format!("flush {addr}: {e}")))?;
-    let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    read_bounded_line(&mut reader, &mut resp_line)
-        .map_err(|e| CommandError::InvalidInput(format!("read {addr}: {e}")))?;
+    read_bounded_line(
+        &mut stream,
+        &mut resp_line,
+        Instant::now() + NETWORK_TIMEOUT,
+    )
+    .map_err(|e| CommandError::InvalidInput(format!("read {addr}: {e}")))?;
     let resp: NetResponse = serde_json::from_str(resp_line.trim())
         .map_err(|e| CommandError::InvalidInput(format!("invalid response from {addr}: {e}")))?;
     Ok(resp)
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
+fn read_bounded_line(
+    stream: &mut TcpStream,
+    line: &mut String,
+    deadline: Instant,
+) -> std::io::Result<usize> {
     let mut bytes = 0usize;
+    let mut buffer = [0u8; 4096];
     loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request read deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
             return Ok(bytes);
         }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let take = newline.map_or(available.len(), |index| index + 1);
+        let newline = buffer[..read].iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(read, |index| index + 1);
         bytes = bytes.saturating_add(take);
         if bytes > MAX_JSON_LINE_BYTES {
             return Err(std::io::Error::new(
@@ -112,9 +128,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::
                 "JSON line exceeds configured limit",
             ));
         }
-        let chunk = &available[..take];
-        line.push_str(&String::from_utf8_lossy(chunk));
-        reader.consume(take);
+        line.push_str(&String::from_utf8_lossy(&buffer[..take]));
         if newline.is_some() {
             return Ok(bytes);
         }
@@ -268,13 +282,8 @@ fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandEr
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "?".into());
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|e| CommandError::InvalidInput(e.to_string()))?,
-    );
     let mut line = String::new();
-    let n = read_bounded_line(&mut reader, &mut line)
+    let n = read_bounded_line(&mut stream, &mut line, Instant::now() + NETWORK_TIMEOUT)
         .map_err(|e| CommandError::InvalidInput(e.to_string()))?;
     if n == 0 {
         return Ok(());
@@ -628,6 +637,7 @@ mod tests {
     use crate::commands::{self, InitArgs, SubmitTxArgs};
     use crate::crypto::{generate_signing_key, signing_key_to_hex};
     use std::fs;
+    use std::io::{BufRead, BufReader};
     use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -716,6 +726,36 @@ mod tests {
         }
         assert!(!limiter.allow("255.255.255.255".parse().unwrap(), start));
         assert_eq!(limiter.clients.len(), MAX_RATE_LIMIT_ENTRIES);
+    }
+
+    #[test]
+    fn slow_drip_request_hits_absolute_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let writer = thread::spawn(move || {
+            for _ in 0..10 {
+                if client.write_all(b"{").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let start = Instant::now();
+        let error = read_bounded_line(
+            &mut server,
+            &mut String::new(),
+            start + Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        writer.join().unwrap();
     }
 
     #[test]
