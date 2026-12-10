@@ -192,6 +192,8 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
     tx.verify_signature().map_err(|error| {
         CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
     })?;
+    storage::validate_mempool_limits(std::slice::from_ref(&tx))
+        .map_err(CommandError::InvalidInput)?;
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
     if state.mempool.iter().any(|existing| existing.id == tx.id) {
@@ -200,6 +202,7 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
             tx.id
         )));
     }
+    storage::validate_mempool_addition(&state.mempool, &tx).map_err(CommandError::InvalidInput)?;
     state.mempool.push(tx.clone());
     storage::save_state_unlocked(data_dir, &state)?;
     drop(_lock);
@@ -238,17 +241,50 @@ pub fn cmd_propose_block(
         .clone()
         .ok_or_else(|| CommandError::InvalidInput("node public key is missing".to_string()))?;
 
+    let empty_block = Block::new_signed_with_proposer(
+        chain.build_next_block_header(
+            timestamp,
+            proposer_name.clone(),
+            proposer_pub.clone(),
+            &[],
+            nonce,
+        ),
+        Vec::new(),
+        "0".repeat(128),
+        state.node.role,
+        state.node.certificate.clone(),
+    );
+    let mut bytes = crate::limits::block_size(&empty_block).map_err(CommandError::InvalidInput)?;
+    let mut count = 0;
+    for tx in state
+        .mempool
+        .iter()
+        .take(crate::limits::MAX_BLOCK_TRANSACTIONS)
+    {
+        bytes += crate::limits::transaction_size(tx).map_err(CommandError::InvalidInput)?
+            + usize::from(count > 0);
+        if bytes > crate::limits::MAX_BLOCK_BYTES {
+            break;
+        }
+        count += 1;
+    }
+    if count == 0 && !state.mempool.is_empty() {
+        return Err(CommandError::InvalidInput(
+            "next transaction does not fit in a block".into(),
+        ));
+    }
+    let transactions = state.mempool[..count].to_vec();
     let header = chain.build_next_block_header(
         timestamp,
-        state.node.node_id.clone(),
+        proposer_name.clone(),
         proposer_pub,
-        &state.mempool,
+        &transactions,
         nonce,
     );
     let signature = storage::sign_block_header_for_node(data_dir, &state, &header)?;
     let block = Block::new_signed_with_proposer(
         header,
-        state.mempool.clone(),
+        transactions,
         signature,
         state.node.role,
         state.node.certificate.clone(),
@@ -260,7 +296,7 @@ pub fn cmd_propose_block(
     let new_height = chain.height();
     let tip_hash = chain.tip().hash.clone();
     state.replace_chain(chain);
-    state.mempool.clear();
+    state.mempool.drain(..tx_count);
     storage::save_state_unlocked(data_dir, &state)?;
     drop(_lock);
 
@@ -424,6 +460,38 @@ mod tests {
         let status = cmd_status(&dir).unwrap();
         assert!(status.contains("Height: 1"));
         assert!(status.contains("Mempool: 0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn submit_rejects_oversized_transaction_without_mutation() {
+        let dir = temp_dir("oversized_submit");
+        init_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut transaction = Transaction::new(
+            "tx-large",
+            "",
+            "x".repeat(storage::MAX_TRANSACTION_BYTES),
+            1,
+            1,
+            "",
+        );
+        transaction.sign(&signer);
+        let error = cmd_submit_tx(
+            &dir,
+            SubmitTxArgs {
+                id: transaction.id,
+                from: transaction.from,
+                to: transaction.to,
+                amount: transaction.amount,
+                nonce: transaction.nonce,
+                signature: transaction.signature,
+                broadcast: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("configured size limit"));
+        assert!(storage::load_state(&dir).unwrap().mempool.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -70,6 +70,8 @@ pub struct RevocationRecord {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationList {
+    #[serde(default)]
+    pub sequence: u64,
     records: BTreeMap<String, RevocationRecord>,
     pub issuer_ca_id: String,
     pub signature: String,
@@ -80,8 +82,20 @@ impl RevocationList {
         Self::default()
     }
 
-    pub fn revoke(&mut self, record: RevocationRecord) {
+    pub fn revoke(&mut self, record: RevocationRecord) -> Result<(), &'static str> {
+        if let Some(existing) = self.records.get(&record.serial) {
+            return if existing == &record {
+                Ok(())
+            } else {
+                Err("revocation records are immutable")
+            };
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("revocation sequence exhausted")?;
         self.records.insert(record.serial.clone(), record);
+        Ok(())
     }
 
     pub fn is_revoked_at_height(&self, serial: &str, height: u64) -> bool {
@@ -94,11 +108,23 @@ impl RevocationList {
         self.records.values()
     }
 
+    pub fn is_successor_of(&self, previous: &Self) -> bool {
+        if self.sequence == previous.sequence {
+            return self == previous;
+        }
+        self.sequence > previous.sequence
+            && previous
+                .records
+                .iter()
+                .all(|(serial, record)| self.records.get(serial) == Some(record))
+    }
+
     pub fn payload_bytes(&self, network_id: &str, chain_id: &str) -> Vec<u8> {
         let mut fields = vec![
             network_id.as_bytes().to_vec(),
             chain_id.as_bytes().to_vec(),
             self.issuer_ca_id.as_bytes().to_vec(),
+            self.sequence.to_be_bytes().to_vec(),
         ];
         for record in self.records.values() {
             fields.extend([
@@ -336,7 +362,8 @@ mod tests {
             revoked_at: 120,
             effective_at_height: 5,
             reason: "compromised".into(),
-        });
+        })
+        .unwrap();
         list.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
         assert!(
             list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
@@ -347,7 +374,8 @@ mod tests {
             revoked_at: 121,
             effective_at_height: 6,
             reason: "tampered".into(),
-        });
+        })
+        .unwrap();
         assert!(
             list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
                 .is_err()
@@ -359,6 +387,81 @@ mod tests {
             .effective_at_height += 1;
         assert!(
             list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn revocation_sequence_is_signed_and_requires_exact_successor() {
+        let mut immutable = RevocationList::new();
+        let original = RevocationRecord {
+            serial: "immutable".into(),
+            revoked_at: 120,
+            effective_at_height: 5,
+            reason: "first".into(),
+        };
+        immutable.revoke(original.clone()).unwrap();
+        let sequence = immutable.sequence;
+        immutable.revoke(original).unwrap();
+        assert_eq!(immutable.sequence, sequence);
+        assert!(
+            immutable
+                .revoke(RevocationRecord {
+                    serial: "immutable".into(),
+                    revoked_at: 121,
+                    effective_at_height: 6,
+                    reason: "changed".into(),
+                })
+                .is_err()
+        );
+        immutable.sequence = u64::MAX;
+        assert!(
+            immutable
+                .revoke(RevocationRecord {
+                    serial: "overflow".into(),
+                    revoked_at: 122,
+                    effective_at_height: 7,
+                    reason: "test".into(),
+                })
+                .is_err()
+        );
+
+        let (ca_id, ca_pub, ca) = setup();
+        let mut first = RevocationList::new();
+        first
+            .revoke(RevocationRecord {
+                serial: "serial-1".into(),
+                revoked_at: 120,
+                effective_at_height: 5,
+                reason: "compromised".into(),
+            })
+            .unwrap();
+        first.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
+        assert!(
+            first
+                .verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+                .is_ok()
+        );
+
+        let mut successor = first.clone();
+        successor
+            .revoke(RevocationRecord {
+                serial: "serial-2".into(),
+                revoked_at: 121,
+                effective_at_height: 8,
+                reason: "compromised".into(),
+            })
+            .unwrap();
+        successor.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
+        assert!(successor.is_successor_of(&first));
+        assert!(!first.is_successor_of(&successor));
+        assert!(!RevocationList::new().is_successor_of(&first));
+
+        let mut tampered = successor;
+        tampered.sequence -= 1;
+        assert!(
+            tampered
+                .verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
                 .is_err()
         );
     }
@@ -412,12 +515,14 @@ mod tests {
         let (ca_id, ca_pub, ca) = setup();
         let identity = validator_identity(&ca, &ca_id);
         let mut revocations = RevocationList::new();
-        revocations.revoke(RevocationRecord {
-            serial: "serial-1".into(),
-            revoked_at: 120,
-            effective_at_height: 5,
-            reason: "compromised".into(),
-        });
+        revocations
+            .revoke(RevocationRecord {
+                serial: "serial-1".into(),
+                revoked_at: 120,
+                effective_at_height: 5,
+                reason: "compromised".into(),
+            })
+            .unwrap();
 
         assert!(
             can_sign_blocks(
@@ -456,12 +561,14 @@ mod tests {
         let (ca_id, ca_pub, ca) = setup();
         let identity = validator_identity(&ca, &ca_id);
         let mut revocations = RevocationList::new();
-        revocations.revoke(RevocationRecord {
-            serial: "serial-1".into(),
-            revoked_at: 120,
-            effective_at_height: 1,
-            reason: "compromised".into(),
-        });
+        revocations
+            .revoke(RevocationRecord {
+                serial: "serial-1".into(),
+                revoked_at: 120,
+                effective_at_height: 1,
+                reason: "compromised".into(),
+            })
+            .unwrap();
         let err = can_sign_blocks(
             &identity,
             &ca_id,

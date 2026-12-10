@@ -1,5 +1,6 @@
 use crate::auth::{BlockAuthorizationContext, NodeIdentity, RevocationList, can_sign_blocks};
 use crate::crypto::verify_payload_hex;
+use crate::limits;
 use crate::manifest::{GENESIS_NODE_ID, GENESIS_PUBLIC_KEY, GENESIS_SIGNATURE};
 use crate::model::{Block, BlockHeader, ChainError, Transaction};
 
@@ -93,6 +94,7 @@ impl Blockchain {
     }
 
     pub fn validate_basic(&self) -> Result<(), ChainError> {
+        limits::chain_size(&self.blocks).map_err(ChainError::InvalidManifest)?;
         let Some(genesis) = self.blocks.first() else {
             return Err(ChainError::EmptyChain);
         };
@@ -259,6 +261,7 @@ impl Blockchain {
                 reason: "block proposer public key does not match certificate".to_string(),
             });
         }
+        limits::validate_chain_append(&self.blocks, &block).map_err(ChainError::InvalidManifest)?;
         let prev = self.tip();
         self.validate_block_link(prev, &block)?;
         self.validate_block_standalone(&block)?;
@@ -551,12 +554,14 @@ mod tests {
         let (ca_id, _ca_pub, ca) = setup_ca();
         let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
         let mut revocations = RevocationList::new();
-        revocations.revoke(RevocationRecord {
-            serial: "s1".into(),
-            revoked_at: 120,
-            effective_at_height: 2,
-            reason: "key compromise".into(),
-        });
+        revocations
+            .revoke(RevocationRecord {
+                serial: "s1".into(),
+                revoked_at: 120,
+                effective_at_height: 2,
+                reason: "key compromise".into(),
+            })
+            .unwrap();
 
         let header = chain.build_next_block_header(
             110,
@@ -603,12 +608,14 @@ mod tests {
         let (ca_id, _ca_pub, ca) = setup_ca();
         let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
         let mut revocations = RevocationList::new();
-        revocations.revoke(RevocationRecord {
-            serial: "s1".into(),
-            revoked_at: 120,
-            effective_at_height: 1,
-            reason: "key compromise".into(),
-        });
+        revocations
+            .revoke(RevocationRecord {
+                serial: "s1".into(),
+                revoked_at: 120,
+                effective_at_height: 1,
+                reason: "key compromise".into(),
+            })
+            .unwrap();
         let header = chain.build_next_block_header(
             130,
             &node.node_id,

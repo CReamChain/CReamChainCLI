@@ -4,12 +4,14 @@ use crate::crypto::{
     CryptoError, generate_signing_key, sign_payload_hex, signing_key_from_hex, signing_key_to_hex,
     verifying_key_to_hex,
 };
+use crate::limits::{self, MAX_STATE_FILE_BYTES};
+pub use crate::limits::{MAX_MEMPOOL_BYTES, MAX_MEMPOOL_TRANSACTIONS, MAX_TRANSACTION_BYTES};
 use crate::manifest::MANIFEST_VERSION;
 use crate::manifest::NetworkManifest;
 use crate::model::{Block, Transaction};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -18,7 +20,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const STATE_FILE_NAME: &str = "state.json";
 pub const CA_KEY_FILE_NAME: &str = "ca.key";
 pub const NODE_KEY_FILE_NAME: &str = "node.key";
-pub const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
 const STATE_LOCK_FILE_NAME: &str = "state.lock";
 const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -179,14 +180,24 @@ pub(crate) fn load_state_unlocked(data_dir: &Path) -> Result<NodeState, StorageE
     if !path.exists() {
         return Err(StorageError::NotInitialized(path));
     }
-    let raw = fs::read_to_string(path)?;
-    let state: NodeState = serde_json::from_str(&raw)?;
-    let chain = state.blockchain()?;
-    if state.mempool.len() > MAX_MEMPOOL_TRANSACTIONS {
+    let file = OpenOptions::new().read(true).open(&path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_STATE_FILE_BYTES as u64 {
         return Err(StorageError::InvalidState(
-            "mempool exceeds configured transaction limit".into(),
+            "state file exceeds configured byte limit".into(),
         ));
     }
+    let mut raw = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STATE_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_STATE_FILE_BYTES {
+        return Err(StorageError::InvalidState(
+            "state file exceeds configured byte limit".into(),
+        ));
+    }
+    let state: NodeState = serde_json::from_slice(&raw)?;
+    let chain = state.blockchain()?;
+    validate_mempool_limits(&state.mempool).map_err(StorageError::InvalidState)?;
     state
         .revocations
         .verify(
@@ -217,19 +228,72 @@ pub(crate) fn load_state_unlocked(data_dir: &Path) -> Result<NodeState, StorageE
     Ok(state)
 }
 
+pub fn validate_mempool_limits(mempool: &[Transaction]) -> Result<(), String> {
+    if mempool.len() > limits::MAX_MEMPOOL_TRANSACTIONS {
+        return Err("mempool exceeds configured transaction limit".into());
+    }
+    let mut total_bytes = 0usize;
+    for transaction in mempool {
+        total_bytes = total_bytes
+            .checked_add(transaction_size(transaction)?)
+            .ok_or_else(|| "mempool size overflow".to_string())?;
+        if total_bytes > limits::MAX_MEMPOOL_BYTES {
+            return Err("mempool exceeds configured byte limit".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_mempool_addition(
+    mempool: &[Transaction],
+    transaction: &Transaction,
+) -> Result<(), String> {
+    if mempool.len() >= limits::MAX_MEMPOOL_TRANSACTIONS {
+        return Err("mempool transaction limit reached".into());
+    }
+    let total_bytes = mempool.iter().try_fold(0usize, |total, existing| {
+        total
+            .checked_add(transaction_size(existing)?)
+            .ok_or_else(|| "mempool size overflow".to_string())
+    })?;
+    let candidate_bytes = total_bytes
+        .checked_add(transaction_size(transaction)?)
+        .ok_or_else(|| "mempool size overflow".to_string())?;
+    if candidate_bytes > limits::MAX_MEMPOOL_BYTES {
+        return Err("mempool exceeds configured byte limit".into());
+    }
+    Ok(())
+}
+
+fn transaction_size(transaction: &Transaction) -> Result<usize, String> {
+    limits::transaction_size(transaction)
+}
+
 pub fn save_state(data_dir: &Path, state: &NodeState) -> Result<(), StorageError> {
     let _lock = StateLock::acquire(data_dir)?;
     save_state_unlocked(data_dir, state)
 }
 
 pub(crate) fn save_state_unlocked(data_dir: &Path, state: &NodeState) -> Result<(), StorageError> {
+    validate_mempool_limits(&state.mempool).map_err(StorageError::InvalidState)?;
     fs::create_dir_all(data_dir)?;
-    let raw = serde_json::to_vec_pretty(state)?;
+    limits::chain_size(&state.chain).map_err(StorageError::InvalidState)?;
+    let raw = serde_json::to_vec(state)?;
+    if raw.len() > MAX_STATE_FILE_BYTES {
+        return Err(StorageError::InvalidState(
+            "state file exceeds configured byte limit".into(),
+        ));
+    }
     let path = state_path(data_dir);
     let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_path = data_dir.join(format!("state.{}.{}.tmp", std::process::id(), id));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     let mut file = options.open(&temp_path)?;
     let result = (|| {
         file.write_all(&raw)?;
@@ -833,6 +897,90 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mempool_transaction_size_and_aggregate_budget_are_enforced() {
+        let dir = temp_dir("mempool_budgets");
+        let _state = initialized_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+
+        let mut oversized =
+            Transaction::new("tx-large", "", "x".repeat(MAX_TRANSACTION_BYTES), 1, 1, "");
+        oversized.sign(&signer);
+        assert!(
+            validate_mempool_addition(&[], &oversized)
+                .unwrap_err()
+                .contains("configured size limit")
+        );
+
+        let mut transactions = Vec::new();
+        for index in 0..20 {
+            let mut transaction = Transaction::new(
+                format!("tx-{index}"),
+                "",
+                "b".repeat(MAX_TRANSACTION_BYTES - 512),
+                1,
+                index,
+                "",
+            );
+            transaction.sign(&signer);
+            transactions.push(transaction);
+        }
+        assert!(
+            validate_mempool_limits(&transactions)
+                .unwrap_err()
+                .contains("byte limit")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_state_file_over_byte_budget_before_parsing() {
+        let dir = temp_dir("oversized_state");
+        initialized_validator(&dir);
+        OpenOptions::new()
+            .write(true)
+            .open(state_path(&dir))
+            .unwrap()
+            .set_len(MAX_STATE_FILE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(
+            load_state(&dir)
+                .unwrap_err()
+                .to_string()
+                .contains("state file exceeds configured byte limit")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_rejects_mempool_over_byte_budget() {
+        let dir = temp_dir("oversized_mempool");
+        let mut state = initialized_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        for index in 0..20 {
+            let mut transaction = Transaction::new(
+                format!("tx-{index}"),
+                "",
+                "b".repeat(MAX_TRANSACTION_BYTES - 512),
+                1,
+                index,
+                "",
+            );
+            transaction.sign(&signer);
+            state.mempool.push(transaction);
+        }
+        fs::write(state_path(&dir), serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let error = load_state(&dir).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mempool exceeds configured byte limit")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

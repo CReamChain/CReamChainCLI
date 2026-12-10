@@ -1,5 +1,6 @@
 use crate::auth::{NodeCertificate, NodeIdentity, NodeRole, can_sign_blocks};
 use crate::commands::CommandError;
+use crate::limits::{self, MAX_BLOCKS_PER_CHAIN_PAGE, MAX_CHAIN_BLOCKS};
 use crate::model::{Block, Transaction};
 use crate::storage::{self, NodeState};
 use serde::{Deserialize, Serialize};
@@ -13,9 +14,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
-const MAX_BLOCK_TRANSACTIONS: usize = 10_000;
-const MAX_CHAIN_BLOCKS: usize = 100_000;
-use crate::storage::MAX_MEMPOOL_TRANSACTIONS;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_WORKERS: usize = 8;
 const CLIENT_QUEUE_CAPACITY: usize = 32;
@@ -30,7 +28,10 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 pub enum NetRequest {
     Ping,
     Status,
-    GetChain,
+    GetChain {
+        start: usize,
+        limit: usize,
+    },
     SubmitTx {
         tx: Transaction,
     },
@@ -56,7 +57,11 @@ pub enum NetResponse {
     Chain {
         manifest: crate::manifest::NetworkManifest,
         revocations: crate::auth::RevocationList,
+        chain_height: u64,
+        tip_hash: String,
+        start: usize,
         blocks: Vec<Block>,
+        next_start: Option<usize>,
     },
     Ok {
         message: String,
@@ -69,20 +74,11 @@ pub enum NetResponse {
 pub fn send_request(addr: &str, req: &NetRequest) -> Result<NetResponse, CommandError> {
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| CommandError::InvalidInput(format!("connect {addr}: {e}")))?;
-    let mut line =
-        serde_json::to_string(req).map_err(|e| CommandError::InvalidInput(e.to_string()))?;
-    line.push('\n');
+    let line = serialize_json_line(req, "request")?;
     stream
         .set_read_timeout(Some(NETWORK_TIMEOUT))
-        .and_then(|_| stream.set_write_timeout(Some(NETWORK_TIMEOUT)))
         .map_err(|e| CommandError::InvalidInput(format!("configure {addr}: {e}")))?;
-    if line.len() > MAX_JSON_LINE_BYTES {
-        return Err(CommandError::InvalidInput(
-            "request exceeds JSON line limit".into(),
-        ));
-    }
-    stream
-        .write_all(line.as_bytes())
+    write_bounded(&mut stream, &line, Instant::now() + NETWORK_TIMEOUT)
         .map_err(|e| CommandError::InvalidInput(format!("write {addr}: {e}")))?;
     stream
         .flush()
@@ -99,12 +95,95 @@ pub fn send_request(addr: &str, req: &NetRequest) -> Result<NetResponse, Command
     Ok(resp)
 }
 
+struct BoundedJsonBuffer {
+    bytes: Vec<u8>,
+}
+
+impl Write for BoundedJsonBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(bytes.len()) > MAX_JSON_LINE_BYTES - 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "JSON line exceeds configured limit",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_json_line<T: Serialize>(value: &T, kind: &str) -> Result<Vec<u8>, CommandError> {
+    let mut buffer = BoundedJsonBuffer {
+        bytes: Vec::with_capacity(MAX_JSON_LINE_BYTES.min(4096)),
+    };
+    serde_json::to_writer(&mut buffer, value)
+        .map_err(|error| CommandError::InvalidInput(format!("serialize {kind}: {error}")))?;
+    buffer.bytes.push(b'\n');
+    Ok(buffer.bytes)
+}
+
+fn write_bounded(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response write deadline exceeded",
+            ));
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write response",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "response write deadline exceeded",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if Instant::now() > deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "response write deadline exceeded",
+        ));
+    }
+    Ok(())
+}
+
+fn serialize_response(resp: &NetResponse) -> Result<Vec<u8>, CommandError> {
+    serialize_json_line(resp, "response")
+}
+
 fn read_bounded_line(
     stream: &mut TcpStream,
     line: &mut String,
     deadline: Instant,
 ) -> std::io::Result<usize> {
-    let mut bytes = 0usize;
+    let mut data = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -116,46 +195,83 @@ fn read_bounded_line(
         }
         stream.set_read_timeout(Some(remaining))?;
         let read = stream.read(&mut buffer)?;
+        if read == 0 && data.is_empty() {
+            return Ok(0);
+        }
         if read == 0 {
-            return Ok(bytes);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unterminated JSON line",
+            ));
         }
         let newline = buffer[..read].iter().position(|byte| *byte == b'\n');
         let take = newline.map_or(read, |index| index + 1);
-        bytes = bytes.saturating_add(take);
-        if bytes > MAX_JSON_LINE_BYTES {
+        if data.len() + take > MAX_JSON_LINE_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "JSON line exceeds configured limit",
             ));
         }
-        line.push_str(&String::from_utf8_lossy(&buffer[..take]));
+        data.extend_from_slice(&buffer[..take]);
         if newline.is_some() {
-            return Ok(bytes);
+            let decoded = std::str::from_utf8(&data)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            line.push_str(decoded);
+            return Ok(data.len());
         }
     }
 }
 
-fn validate_network_limits(state: &NodeState) -> Result<(), CommandError> {
-    if state.chain.len() > MAX_CHAIN_BLOCKS {
+fn chain_page(
+    state: &NodeState,
+    start: usize,
+    requested_limit: usize,
+) -> Result<(Vec<Block>, Option<usize>), CommandError> {
+    if requested_limit == 0 || requested_limit > MAX_BLOCKS_PER_CHAIN_PAGE {
         return Err(CommandError::InvalidInput(
-            "chain exceeds configured block limit".into(),
+            "invalid chain page limit".into(),
         ));
     }
-    if state.mempool.len() > MAX_MEMPOOL_TRANSACTIONS {
+    let Some(tip) = state.chain.last().filter(|_| start < state.chain.len()) else {
         return Err(CommandError::InvalidInput(
-            "mempool exceeds configured transaction limit".into(),
+            "chain page start is out of range".into(),
+        ));
+    };
+    let empty_page = NetResponse::Chain {
+        manifest: state.manifest.clone(),
+        revocations: state.revocations.clone(),
+        chain_height: tip.header.index,
+        tip_hash: tip.hash.clone(),
+        start,
+        blocks: Vec::new(),
+        next_start: Some(MAX_CHAIN_BLOCKS),
+    };
+    let mut bytes = serialize_response(&empty_page)?.len();
+    let mut blocks = Vec::new();
+    for block in state.chain[start..].iter().take(requested_limit) {
+        bytes += limits::block_size(block).map_err(CommandError::InvalidInput)?
+            + usize::from(!blocks.is_empty());
+        if bytes > MAX_JSON_LINE_BYTES {
+            break;
+        }
+        blocks.push(block.clone());
+    }
+    if blocks.is_empty() {
+        return Err(CommandError::InvalidInput(
+            "block and chain metadata exceed the page byte limit".into(),
         ));
     }
-    if state
-        .chain
-        .iter()
-        .any(|block| block.transactions.len() > MAX_BLOCK_TRANSACTIONS)
-    {
-        return Err(CommandError::InvalidInput(
-            "block exceeds configured transaction limit".into(),
-        ));
-    }
-    Ok(())
+    let end = start + blocks.len();
+    let next_start = (end < state.chain.len()).then_some(end);
+    Ok((blocks, next_start))
+}
+
+fn chain_extends(local: &[Block], remote: &[Block]) -> bool {
+    remote.len() >= local.len()
+        && local
+            .iter()
+            .zip(remote)
+            .all(|(local_block, remote_block)| local_block.hash == remote_block.hash)
 }
 
 #[derive(Debug)]
@@ -276,7 +392,6 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
 fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandError> {
     stream
         .set_read_timeout(Some(NETWORK_TIMEOUT))
-        .and_then(|_| stream.set_write_timeout(Some(NETWORK_TIMEOUT)))
         .map_err(|e| CommandError::InvalidInput(format!("configure client: {e}")))?;
     let peer = stream
         .peer_addr()
@@ -291,11 +406,8 @@ fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandEr
     let req: NetRequest = serde_json::from_str(line.trim())
         .map_err(|e| CommandError::InvalidInput(format!("invalid request: {e}")))?;
     let resp = handle_request(data_dir, req);
-    let mut out = serde_json::to_string(&resp)
-        .unwrap_or_else(|e| format!("{{\"type\":\"error\",\"message\":\"{}\"}}", e));
-    out.push('\n');
-    stream
-        .write_all(out.as_bytes())
+    let out = serialize_response(&resp)?;
+    write_bounded(&mut stream, &out, Instant::now() + NETWORK_TIMEOUT)
         .map_err(|e| CommandError::InvalidInput(format!("write {peer}: {e}")))?;
     Ok(())
 }
@@ -319,19 +431,26 @@ fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
                 message: e.to_string(),
             },
         },
-        NetRequest::GetChain => match storage::load_state(data_dir) {
-            Ok(s) => match validate_network_limits(&s) {
-                Ok(()) => NetResponse::Chain {
-                    manifest: s.manifest,
-                    revocations: s.revocations,
-                    blocks: s.chain,
+        NetRequest::GetChain { start, limit } => match storage::load_state(data_dir) {
+            Ok(state) => match chain_page(&state, start, limit) {
+                Ok((blocks, next_start)) => NetResponse::Chain {
+                    manifest: state.manifest,
+                    revocations: state.revocations,
+                    chain_height: state.chain.last().map_or(0, |block| block.header.index),
+                    tip_hash: state
+                        .chain
+                        .last()
+                        .map_or_else(String::new, |block| block.hash.clone()),
+                    start,
+                    blocks,
+                    next_start,
                 },
-                Err(e) => NetResponse::Error {
-                    message: e.to_string(),
+                Err(error) => NetResponse::Error {
+                    message: error.to_string(),
                 },
             },
-            Err(e) => NetResponse::Error {
-                message: e.to_string(),
+            Err(error) => NetResponse::Error {
+                message: error.to_string(),
             },
         },
         NetRequest::SubmitTx { tx } => match submit_tx_internal(data_dir, tx) {
@@ -369,14 +488,10 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
     tx.verify_signature().map_err(|error| {
         CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
     })?;
+    storage::validate_mempool_limits(std::slice::from_ref(&tx))
+        .map_err(CommandError::InvalidInput)?;
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
-    validate_network_limits(&state)?;
-    if state.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
-        return Err(CommandError::InvalidInput(
-            "mempool transaction limit reached".into(),
-        ));
-    }
     if let Some(existing) = state.mempool.iter().find(|existing| existing.id == tx.id) {
         if existing == &tx {
             return Ok(format!(
@@ -390,6 +505,7 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
         )));
     }
     let id = tx.id.clone();
+    storage::validate_mempool_addition(&state.mempool, &tx).map_err(CommandError::InvalidInput)?;
     state.mempool.push(tx);
     storage::save_state_unlocked(data_dir, &state)?;
     drop(_lock);
@@ -408,14 +524,9 @@ fn push_block_internal(
 ) -> Result<String, CommandError> {
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
-    validate_network_limits(&state)?;
     let mut chain = state.blockchain()?;
     let height = block.header.index;
-    if block.transactions.len() > MAX_BLOCK_TRANSACTIONS {
-        return Err(CommandError::InvalidInput(
-            "block transaction limit exceeded".into(),
-        ));
-    }
+    limits::block_size(&block).map_err(CommandError::InvalidInput)?;
 
     if chain.tip().hash == block.hash {
         return Ok(format!("Block {} already present (tip)", height));
@@ -507,17 +618,98 @@ pub fn cmd_peers_list(data_dir: &Path) -> Result<String, CommandError> {
 }
 
 pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
-    let resp = send_request(peer, &NetRequest::GetChain)?;
-    let NetResponse::Chain {
-        manifest,
-        revocations,
-        blocks,
-    } = resp
-    else {
-        return Err(CommandError::InvalidInput(format!(
-            "unexpected response from {peer}"
-        )));
-    };
+    let mut start = 0usize;
+    let mut manifest = None;
+    let mut revocations = None;
+    let mut chain_height = None;
+    let mut tip_hash = None;
+    let mut blocks = Vec::new();
+    let mut chain_bytes = 2;
+    loop {
+        let response = send_request(
+            peer,
+            &NetRequest::GetChain {
+                start,
+                limit: MAX_BLOCKS_PER_CHAIN_PAGE,
+            },
+        )?;
+        let NetResponse::Chain {
+            manifest: page_manifest,
+            revocations: page_revocations,
+            chain_height: page_chain_height,
+            tip_hash: page_tip_hash,
+            start: page_start,
+            blocks: page_blocks,
+            next_start,
+        } = response
+        else {
+            return Err(CommandError::InvalidInput(format!(
+                "unexpected response from {peer}"
+            )));
+        };
+        if page_start != start || page_blocks.is_empty() {
+            return Err(CommandError::InvalidInput(
+                "peer returned an invalid chain page".into(),
+            ));
+        }
+        if let Some(expected_manifest) = &manifest {
+            if expected_manifest != &page_manifest
+                || revocations.as_ref() != Some(&page_revocations)
+                || chain_height != Some(page_chain_height)
+                || tip_hash.as_ref() != Some(&page_tip_hash)
+            {
+                return Err(CommandError::InvalidInput(
+                    "peer network state changed during chain pagination".into(),
+                ));
+            }
+        } else {
+            manifest = Some(page_manifest);
+            revocations = Some(page_revocations);
+            chain_height = Some(page_chain_height);
+            tip_hash = Some(page_tip_hash);
+        }
+        let page_len = page_blocks.len();
+        if page_len > MAX_BLOCKS_PER_CHAIN_PAGE
+            || blocks.len().saturating_add(page_len) > MAX_CHAIN_BLOCKS
+        {
+            return Err(CommandError::InvalidInput(
+                "peer chain exceeds configured block limit".into(),
+            ));
+        }
+        if page_chain_height >= MAX_CHAIN_BLOCKS as u64 {
+            return Err(CommandError::InvalidInput(
+                "peer chain exceeds configured block limit".into(),
+            ));
+        }
+        for block in page_blocks {
+            chain_bytes += limits::block_size(&block).map_err(CommandError::InvalidInput)?
+                + usize::from(!blocks.is_empty());
+            if chain_bytes > limits::MAX_CHAIN_BYTES {
+                return Err(CommandError::InvalidInput(
+                    "peer chain exceeds configured byte limit".into(),
+                ));
+            }
+            blocks.push(block);
+        }
+        let expected_len = page_chain_height as usize + 1;
+        match next_start {
+            Some(next) if next == blocks.len() && next < expected_len => start = next,
+            None if blocks.len() == expected_len
+                && blocks.last().map(|block| &block.hash) == tip_hash.as_ref() =>
+            {
+                break;
+            }
+            _ => {
+                return Err(CommandError::InvalidInput(
+                    "peer returned a discontinuous or incomplete chain".into(),
+                ));
+            }
+        }
+    }
+    let manifest =
+        manifest.ok_or_else(|| CommandError::InvalidInput("peer returned no chain".into()))?;
+    let revocations = revocations
+        .ok_or_else(|| CommandError::InvalidInput("peer returned no revocation state".into()))?;
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
     if state.manifest != manifest {
@@ -533,12 +725,18 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
             &manifest.chain_id,
         )
         .map_err(CommandError::InvalidInput)?;
+    let local = state.blockchain()?;
+    if !revocations.is_successor_of(&state.revocations) {
+        return Err(CommandError::InvalidInput(
+            "peer revocation list omits or changes an existing revocation".into(),
+        ));
+    }
     let remote = crate::chain::Blockchain::from_blocks_authorized(
         manifest.trusted_ca_id.clone(),
         manifest.trusted_ca_public_key.clone(),
         manifest.network_id.clone(),
         manifest.chain_id.clone(),
-        blocks.clone(),
+        blocks,
         &revocations,
     )?;
     manifest
@@ -549,20 +747,29 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
                 .expect("validated chain is non-empty"),
         )
         .map_err(CommandError::InvalidInput)?;
-    let local = state.blockchain()?;
     if remote.height() <= local.height() {
+        if remote.height() == local.height() && !chain_extends(local.blocks(), remote.blocks()) {
+            return Err(CommandError::InvalidInput(
+                "peer chain diverges at local height; refusing implicit reorganization".into(),
+            ));
+        }
+        local.validate_authorized(&revocations)?;
+        let revocations_changed = state.revocations != revocations;
+        if revocations_changed {
+            state.revocations = revocations;
+            storage::save_state_unlocked(data_dir, &state)?;
+        }
         return Ok(format!(
-            "Local chain is up to date (height {}).",
-            local.height()
+            "Local chain is up to date (height {}); revocations {}.",
+            local.height(),
+            if revocations_changed {
+                "updated"
+            } else {
+                "unchanged"
+            }
         ));
     }
-    if remote.blocks().len() < local.blocks().len()
-        || local
-            .blocks()
-            .iter()
-            .zip(remote.blocks())
-            .any(|(local_block, remote_block)| local_block.hash != remote_block.hash)
-    {
+    if !chain_extends(local.blocks(), remote.blocks()) {
         return Err(CommandError::InvalidInput(
             "peer chain does not extend local history; refusing implicit reorganization".into(),
         ));
@@ -716,6 +923,46 @@ mod tests {
     }
 
     #[test]
+    fn json_line_serializer_rejects_oversized_requests() {
+        let request = NetRequest::SubmitTx {
+            tx: Transaction::new(
+                "oversized",
+                "sender",
+                "x".repeat(MAX_JSON_LINE_BYTES),
+                1,
+                1,
+                "signature",
+            ),
+        };
+        assert!(serialize_json_line(&request, "request").is_err());
+    }
+
+    #[test]
+    fn response_serializer_rejects_oversized_chain() {
+        let manifest = crate::manifest::NetworkManifest::new("ca", "public-key");
+        let mut block =
+            crate::manifest::NetworkManifest::new("ca", "public-key").expected_genesis();
+        block.transactions = vec![Transaction::new(
+            "id",
+            "from",
+            "to",
+            1,
+            1,
+            "x".repeat(MAX_JSON_LINE_BYTES),
+        )];
+        let response = NetResponse::Chain {
+            manifest,
+            revocations: crate::auth::RevocationList::new(),
+            chain_height: 0,
+            tip_hash: block.hash.clone(),
+            start: 0,
+            blocks: vec![block],
+            next_start: None,
+        };
+        assert!(serialize_response(&response).is_err());
+    }
+
+    #[test]
     fn rate_limiter_bounds_client_table() {
         let mut limiter = ConnectionRateLimiter::new();
         let start = std::time::Instant::now();
@@ -735,7 +982,7 @@ mod tests {
         let mut client = TcpStream::connect(address).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let writer = thread::spawn(move || {
-            for _ in 0..10 {
+            for _ in 0..4 {
                 if client.write_all(b"{").is_err() {
                     break;
                 }
@@ -754,8 +1001,20 @@ mod tests {
             error.kind(),
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
         ));
-        assert!(start.elapsed() < Duration::from_millis(500));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(500));
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn write_deadline_rejects_expired_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(address).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let error = write_bounded(&mut server, b"response", deadline).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -936,6 +1195,67 @@ mod tests {
     }
 
     #[test]
+    fn submit_tx_rejects_oversized_transaction_without_mutation() {
+        let dir = temp_dir("oversized_network_tx");
+        init_validator(&dir, "node-a", "serial-a");
+        let signer = generate_signing_key().unwrap();
+        let mut tx = Transaction::new(
+            "tx-large",
+            "",
+            "x".repeat(storage::MAX_TRANSACTION_BYTES),
+            1,
+            1,
+            "",
+        );
+        tx.sign(&signer);
+        let error = submit_tx_internal(&dir, tx).unwrap_err();
+        assert!(error.to_string().contains("configured size limit"));
+        assert!(storage::load_state(&dir).unwrap().mempool.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn syncs_history_larger_than_one_json_line() {
+        let source = temp_dir("paged_source");
+        let target = temp_dir("paged_target");
+        seed_shared_ca(&source, &target);
+        init_validator(&source, "source", "source-cert");
+        init_validator(&target, "target", "target-cert");
+        let signer = generate_signing_key().unwrap();
+        for height in 1..=3 {
+            for item in 0..8 {
+                let mut tx = Transaction::new(
+                    format!("tx-{height}-{item}"),
+                    "",
+                    "ж".repeat(25_000),
+                    1,
+                    item,
+                    "",
+                );
+                tx.sign(&signer);
+                submit_tx_internal(&source, tx).unwrap();
+            }
+            commands::cmd_propose_block(&source, 150 + height, 0, false, false).unwrap();
+        }
+        let expected = storage::load_state(&source).unwrap();
+        assert!(limits::chain_size(&expected.chain).unwrap() > MAX_JSON_LINE_BYTES);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let source_for_server = source.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                handle_client(&source_for_server, listener.accept().unwrap().0).unwrap();
+            }
+        });
+        let result = cmd_sync(&target, &address.to_string()).unwrap();
+        server.join().unwrap();
+        assert!(result.contains("New height: 3"));
+        assert_eq!(storage::load_state(&target).unwrap().chain, expected.chain);
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
     fn syncs_chain_from_peer() {
         let dir_a = temp_dir("a");
         let dir_b = temp_dir("b");
@@ -981,6 +1301,100 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir_a);
         let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn sync_updates_revocations_without_chain_growth() {
+        let local_dir = temp_dir("sync_revocation_update_local");
+        let peer_dir = temp_dir("sync_revocation_update_peer");
+        seed_shared_ca(&local_dir, &peer_dir);
+        init_validator(&local_dir, "node-local", "serial-local");
+        init_validator(&peer_dir, "node-peer", "serial-peer");
+        commands::cmd_propose_block(&local_dir, 150, 0, true, false).unwrap();
+
+        let mut peer_state = storage::load_state(&peer_dir).unwrap();
+        peer_state
+            .revocations
+            .revoke(crate::auth::RevocationRecord {
+                serial: "serial-revoked".into(),
+                revoked_at: 100,
+                effective_at_height: 1,
+                reason: "test".into(),
+            })
+            .unwrap();
+        let ca = storage::load_ca_signing_key(&peer_dir).unwrap();
+        peer_state.revocations.sign(
+            &peer_state.manifest.trusted_ca_id,
+            &peer_state.manifest.network_id,
+            &peer_state.manifest.chain_id,
+            &ca,
+        );
+        storage::save_state(&peer_dir, &peer_state).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let peer_dir_clone = peer_dir.clone();
+        thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = super::handle_client(&peer_dir_clone, stream);
+            }
+        });
+        thread::sleep(Duration::from_millis(50));
+
+        let result = commands::cmd_sync(&local_dir, &address).unwrap();
+        assert!(result.contains("revocations updated"));
+        let local_state = storage::load_state(&local_dir).unwrap();
+        assert_eq!(local_state.chain.len(), 2);
+        assert_eq!(local_state.revocations, peer_state.revocations);
+        let _ = fs::remove_dir_all(local_dir);
+        let _ = fs::remove_dir_all(peer_dir);
+    }
+
+    #[test]
+    fn sync_rejects_revocation_list_rollback() {
+        let local_dir = temp_dir("sync_revocation_local");
+        let peer_dir = temp_dir("sync_revocation_peer");
+        seed_shared_ca(&local_dir, &peer_dir);
+        init_validator(&local_dir, "node-local", "serial-local");
+        init_validator(&peer_dir, "node-peer", "serial-peer");
+        commands::cmd_propose_block(&local_dir, 150, 0, true, false).unwrap();
+        let mut local_state = storage::load_state(&local_dir).unwrap();
+        local_state
+            .revocations
+            .revoke(crate::auth::RevocationRecord {
+                serial: "serial-revoked".into(),
+                revoked_at: 100,
+                effective_at_height: 1,
+                reason: "test".into(),
+            })
+            .unwrap();
+        let ca = storage::load_ca_signing_key(&local_dir).unwrap();
+        local_state.revocations.sign(
+            &local_state.manifest.trusted_ca_id,
+            &local_state.manifest.network_id,
+            &local_state.manifest.chain_id,
+            &ca,
+        );
+        storage::save_state(&local_dir, &local_state).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let peer_dir_clone = peer_dir.clone();
+        thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = super::handle_client(&peer_dir_clone, stream);
+            }
+        });
+        thread::sleep(Duration::from_millis(50));
+
+        let before = storage::load_state(&local_dir).unwrap();
+        let error = commands::cmd_sync(&local_dir, &address).unwrap_err();
+        assert!(error.to_string().contains("omits or changes"));
+        let after = storage::load_state(&local_dir).unwrap();
+        assert_eq!(after.revocations, before.revocations);
+        assert_eq!(after.chain, before.chain);
+        let _ = fs::remove_dir_all(local_dir);
+        let _ = fs::remove_dir_all(peer_dir);
     }
 
     #[test]

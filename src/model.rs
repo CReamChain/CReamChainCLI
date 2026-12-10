@@ -46,6 +46,10 @@ impl Transaction {
         }
     }
 
+    pub fn serialized_size(&self) -> Result<usize, serde_json::Error> {
+        Ok(serde_json::to_vec(self)?.len())
+    }
+
     pub fn payload_for_signing(&self) -> Vec<u8> {
         canonical_payload(
             b"creamchain/transaction-signing/v1",
@@ -256,6 +260,13 @@ mod tests {
         let other_signer = crate::crypto::generate_signing_key().unwrap();
         tx.from = verifying_key_to_hex(&other_signer.verifying_key());
         assert!(tx.verify_signature().is_err());
+    }
+
+    #[test]
+    fn serialized_size_counts_json_escaping() {
+        let plain = Transaction::new("id", "from", "to", 1, 1, "sig");
+        let escaped = Transaction::new("id", "from", "\n".repeat(10), 1, 1, "sig");
+        assert!(escaped.serialized_size().unwrap() > plain.serialized_size().unwrap());
     }
 
     #[test]

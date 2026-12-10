@@ -2,6 +2,7 @@ pub mod auth;
 pub mod chain;
 pub mod commands;
 pub mod crypto;
+pub mod limits;
 pub mod manifest;
 pub mod model;
 pub mod network;
