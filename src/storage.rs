@@ -9,6 +9,7 @@ use crate::model::{Block, Transaction};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STATE_FILE_NAME: &str = "state.json";
 pub const CA_KEY_FILE_NAME: &str = "ca.key";
@@ -111,6 +112,13 @@ pub fn node_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(NODE_KEY_FILE_NAME)
 }
 
+fn current_unix_time() -> Result<u64, StorageError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| StorageError::InvalidState(format!("system clock is before Unix epoch: {e}")))?
+        .as_secs())
+}
+
 pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
     let path = state_path(data_dir);
     if !path.exists() {
@@ -118,7 +126,10 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
     }
     let raw = fs::read_to_string(path)?;
     let state: NodeState = serde_json::from_str(&raw)?;
-    let _ = state.blockchain()?;
+    let chain = state.blockchain()?;
+    chain
+        .validate_authorized(&state.revocations, current_unix_time()?)
+        .map_err(StorageError::Chain)?;
     Ok(state)
 }
 
@@ -284,7 +295,7 @@ mod tests {
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
-                cert_not_after: 1000,
+                cert_not_after: u64::MAX,
                 timestamp: 100,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
@@ -310,7 +321,7 @@ mod tests {
             role: NodeRole::AuthorizedValidator,
             cert_serial: "s1".into(),
             cert_not_before: 0,
-            cert_not_after: 1000,
+            cert_not_after: u64::MAX,
             timestamp: 100,
             network_id: "creamchain-local".into(),
             chain_id: "creamchain-main".into(),
@@ -332,7 +343,7 @@ mod tests {
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
-                cert_not_after: 1000,
+                cert_not_after: u64::MAX,
                 timestamp: 100,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
@@ -359,7 +370,7 @@ mod tests {
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
-                cert_not_after: 1000,
+                cert_not_after: u64::MAX,
                 timestamp: 100,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),

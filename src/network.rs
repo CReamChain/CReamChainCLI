@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -162,6 +163,13 @@ fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
     }
 }
 
+fn current_unix_time() -> Result<u64, CommandError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| CommandError::InvalidInput(format!("system clock is before Unix epoch: {e}")))?
+        .as_secs())
+}
+
 fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, CommandError> {
     if tx.id.trim().is_empty() || tx.from.trim().is_empty() || tx.to.trim().is_empty() {
         return Err(CommandError::InvalidInput(
@@ -281,10 +289,12 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
             "peer network manifest mismatch".into(),
         ));
     }
-    let remote = crate::chain::Blockchain::from_blocks(
+    let remote = crate::chain::Blockchain::from_blocks_authorized(
         manifest.trusted_ca_id.clone(),
         manifest.trusted_ca_public_key.clone(),
         blocks.clone(),
+        &state.revocations,
+        current_unix_time()?,
     )?;
     manifest
         .validate_genesis(

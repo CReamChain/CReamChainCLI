@@ -163,7 +163,13 @@ pub fn cmd_propose_block(
         nonce,
     );
     let signature = storage::sign_block_header_for_node(data_dir, &state, &header)?;
-    let block = Block::new_signed(header, state.mempool.clone(), signature);
+    let block = Block::new_signed_with_proposer(
+        header,
+        state.mempool.clone(),
+        signature,
+        state.node.role,
+        state.node.certificate.clone(),
+    );
     let tx_count = block.transactions.len();
     let block_for_broadcast = block.clone();
 
@@ -235,7 +241,7 @@ mod tests {
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
-                cert_not_after: 1000,
+                cert_not_after: u64::MAX,
                 timestamp: 100,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
@@ -255,7 +261,7 @@ mod tests {
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
-                cert_not_after: 1000,
+                cert_not_after: u64::MAX,
                 timestamp: 100,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
@@ -307,7 +313,7 @@ mod tests {
                 role: NodeRole::Observer,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
-                cert_not_after: 1000,
+                cert_not_after: u64::MAX,
                 timestamp: 100,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),

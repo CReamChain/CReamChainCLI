@@ -39,6 +39,18 @@ impl Blockchain {
         Ok(chain)
     }
 
+    pub fn from_blocks_authorized(
+        trusted_ca_id: impl Into<String>,
+        trusted_ca_public_key: impl Into<String>,
+        blocks: Vec<Block>,
+        revocations: &RevocationList,
+        now: u64,
+    ) -> Result<Self, ChainError> {
+        let chain = Self::from_blocks(trusted_ca_id, trusted_ca_public_key, blocks)?;
+        chain.validate_authorized(revocations, now)?;
+        Ok(chain)
+    }
+
     pub fn into_blocks(self) -> Vec<Block> {
         self.blocks
     }
@@ -122,6 +134,38 @@ impl Blockchain {
             reason: e.to_string(),
         })?;
 
+        Ok(())
+    }
+
+    pub fn validate_authorized(
+        &self,
+        revocations: &RevocationList,
+        now: u64,
+    ) -> Result<(), ChainError> {
+        for block in self.blocks.iter().skip(1) {
+            let certificate = block.proposer_certificate.clone().ok_or(
+                ChainError::MissingProposerCertificate {
+                    index: block.header.index,
+                },
+            )?;
+            let proposer = NodeIdentity {
+                node_id: block.header.proposer_node_id.clone(),
+                role: block.proposer_role,
+                public_key: Some(block.header.proposer_public_key.clone()),
+                certificate: Some(certificate),
+            };
+            can_sign_blocks(
+                &proposer,
+                &self.trusted_ca_id,
+                &self.trusted_ca_public_key,
+                revocations,
+                now,
+            )
+            .map_err(|e| ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id,
+                reason: e.to_string(),
+            })?;
+        }
         Ok(())
     }
 
@@ -324,7 +368,13 @@ mod tests {
             0,
         );
         let sig = sign_header(&node_sk, &header);
-        let block = Block::new_signed(header, vec![tx], sig);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![tx],
+            sig,
+            node.role,
+            node.certificate.clone(),
+        );
         chain.append_block(block, &node, &revocations, 150).unwrap();
         assert_eq!(chain.height(), 1);
     }
@@ -347,7 +397,13 @@ mod tests {
             0,
         );
         let sig = sign_header(&node_sk, &header);
-        let block = Block::new_signed(header, vec![], sig);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            sig,
+            node.role,
+            node.certificate.clone(),
+        );
         let err = chain
             .append_block(block, &node, &revocations, 150)
             .unwrap_err();

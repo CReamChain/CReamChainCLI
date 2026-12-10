@@ -1,4 +1,5 @@
-﻿use crate::crypto::sha256_hex_str;
+﻿use crate::auth::{NodeCertificate, NodeRole};
+use crate::crypto::sha256_hex_str;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 
@@ -77,6 +78,8 @@ pub struct Block {
     pub transactions: Vec<Transaction>,
     /// Ed25519 signature (hex) by proposer over header payload bytes.
     pub proposer_signature: String,
+    pub proposer_role: NodeRole,
+    pub proposer_certificate: Option<NodeCertificate>,
     pub hash: String,
 }
 
@@ -106,11 +109,29 @@ impl Block {
         transactions: Vec<Transaction>,
         proposer_signature: impl Into<String>,
     ) -> Self {
+        Self::new_signed_with_proposer(
+            header,
+            transactions,
+            proposer_signature,
+            NodeRole::AuthorizedValidator,
+            None,
+        )
+    }
+
+    pub fn new_signed_with_proposer(
+        header: BlockHeader,
+        transactions: Vec<Transaction>,
+        proposer_signature: impl Into<String>,
+        proposer_role: NodeRole,
+        proposer_certificate: Option<NodeCertificate>,
+    ) -> Self {
         let hash = Self::calculate_hash(&header);
         Self {
             header,
             transactions,
             proposer_signature: proposer_signature.into(),
+            proposer_role,
+            proposer_certificate,
             hash,
         }
     }
@@ -129,6 +150,7 @@ pub enum ChainError {
     MissingProposerSignature { index: u64 },
     InvalidBlockSignature { index: u64, reason: String },
     InvalidManifest(String),
+    MissingProposerCertificate { index: u64 },
 }
 
 impl Display for ChainError {
@@ -153,6 +175,9 @@ impl Display for ChainError {
                 write!(f, "invalid block signature at block {index}: {reason}")
             }
             Self::InvalidManifest(reason) => write!(f, "invalid network manifest: {reason}"),
+            Self::MissingProposerCertificate { index } => {
+                write!(f, "missing proposer certificate at block {index}")
+            }
         }
     }
 }
