@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod model;
 pub mod network;
 pub mod storage;
+pub mod tls;
 
 pub use auth::{
     AuthorizationError, BlockAuthorizationContext, NodeCertificate, NodeIdentity, NodeRole,

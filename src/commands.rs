@@ -1,5 +1,6 @@
 use crate::auth::NodeRole;
 use crate::model::{Block, ChainError, Transaction};
+use crate::network::PeerTransport;
 use crate::storage::{self, InitConfig, StorageError};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,7 +36,7 @@ pub struct SubmitTxArgs {
     pub amount: u64,
     pub nonce: u64,
     pub signature: String,
-    pub broadcast: bool,
+    pub broadcast: Option<PeerTransport>,
 }
 
 impl std::fmt::Display for CommandError {
@@ -211,8 +212,8 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
         args.id,
         state.mempool.len()
     );
-    if args.broadcast {
-        let b = crate::network::cmd_broadcast_tx(data_dir, tx)?;
+    if let Some(transport) = args.broadcast {
+        let b = crate::network::cmd_broadcast_tx(data_dir, tx, &transport)?;
         msg.push_str(&format!("\n{b}"));
     }
     Ok(msg)
@@ -223,7 +224,7 @@ pub fn cmd_propose_block(
     timestamp: u64,
     nonce: u64,
     allow_empty: bool,
-    broadcast: bool,
+    broadcast: Option<PeerTransport>,
 ) -> Result<String, CommandError> {
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
@@ -304,8 +305,8 @@ pub fn cmd_propose_block(
         "Block proposed by '{}'. Height: {}. Tx included: {}. Tip hash: {}",
         proposer_name, new_height, tx_count, tip_hash
     );
-    if broadcast {
-        let b = crate::network::cmd_broadcast_block(data_dir, block_for_broadcast)?;
+    if let Some(transport) = broadcast {
+        let b = crate::network::cmd_broadcast_block(data_dir, block_for_broadcast, &transport)?;
         msg.push_str(&format!("\n{b}"));
     }
     Ok(msg)
@@ -329,12 +330,25 @@ pub fn cmd_peers(data_dir: &Path) -> Result<String, CommandError> {
     crate::network::cmd_peers_list(data_dir)
 }
 
-pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
-    crate::network::cmd_sync(data_dir, peer)
+pub fn cmd_sync(
+    data_dir: &Path,
+    peer: &str,
+    transport: &crate::network::PeerTransport,
+    expected_name: Option<&str>,
+) -> Result<String, CommandError> {
+    crate::network::cmd_sync(data_dir, peer, transport, expected_name)
 }
 
-pub fn cmd_serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
-    crate::network::serve(data_dir, listen)
+pub fn cmd_serve(
+    data_dir: &Path,
+    listen: &str,
+    ca: &Path,
+    cert: &Path,
+    key: &Path,
+) -> Result<String, CommandError> {
+    let config = crate::tls::server_config(ca, cert, key)
+        .map_err(|e| CommandError::InvalidInput(format!("TLS configuration: {e}")))?;
+    crate::network::serve(data_dir, listen, config)
 }
 #[cfg(test)]
 mod tests {
@@ -451,11 +465,11 @@ mod tests {
                 amount: tx.amount,
                 nonce: tx.nonce,
                 signature: tx.signature,
-                broadcast: false,
+                broadcast: None,
             },
         )
         .unwrap();
-        let out = cmd_propose_block(&dir, 150, 0, false, false).unwrap();
+        let out = cmd_propose_block(&dir, 150, 0, false, None).unwrap();
         assert!(out.contains("Height: 1"));
         let status = cmd_status(&dir).unwrap();
         assert!(status.contains("Height: 1"));
@@ -486,7 +500,7 @@ mod tests {
                 amount: transaction.amount,
                 nonce: transaction.nonce,
                 signature: transaction.signature,
-                broadcast: false,
+                broadcast: None,
             },
         )
         .unwrap_err();
@@ -512,7 +526,7 @@ mod tests {
                 amount: tx.amount,
                 nonce: tx.nonce,
                 signature: tx.signature,
-                broadcast: false,
+                broadcast: None,
             },
         )
         .unwrap_err();
@@ -545,7 +559,7 @@ mod tests {
             },
         )
         .unwrap();
-        let err = cmd_propose_block(&dir, 150, 0, true, false).unwrap_err();
+        let err = cmd_propose_block(&dir, 150, 0, true, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("not authorized") || msg.contains("role") || msg.contains("Missing"));
         let _ = fs::remove_dir_all(dir);
@@ -567,7 +581,7 @@ mod tests {
                 amount: tx.amount,
                 nonce: tx.nonce,
                 signature: tx.signature.clone(),
-                broadcast: false,
+                broadcast: None,
             },
         )
         .unwrap();
@@ -582,7 +596,7 @@ mod tests {
                 amount: tx_second.amount,
                 nonce: tx_second.nonce,
                 signature: tx_second.signature,
-                broadcast: false,
+                broadcast: None,
             },
         )
         .unwrap_err();

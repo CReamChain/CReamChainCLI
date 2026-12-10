@@ -3,9 +3,11 @@ use crate::commands::CommandError;
 use crate::limits::{self, MAX_BLOCKS_PER_CHAIN_PAGE, MAX_CHAIN_BLOCKS};
 use crate::model::{Block, Transaction};
 use crate::storage::{self, NodeState};
+use crate::tls;
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -71,21 +73,61 @@ pub enum NetResponse {
     },
 }
 
-pub fn send_request(addr: &str, req: &NetRequest) -> Result<NetResponse, CommandError> {
-    let mut stream = TcpStream::connect(addr)
-        .map_err(|e| CommandError::InvalidInput(format!("connect {addr}: {e}")))?;
+#[derive(Clone)]
+pub enum PeerTransport {
+    MutualTls(Arc<rustls::ClientConfig>),
+    #[cfg(test)]
+    Plaintext,
+}
+
+pub fn send_request(
+    addr: &str,
+    req: &NetRequest,
+    transport: &PeerTransport,
+    expected_name: Option<&str>,
+) -> Result<NetResponse, CommandError> {
     let line = serialize_json_line(req, "request")?;
-    stream
-        .set_read_timeout(Some(NETWORK_TIMEOUT))
-        .map_err(|e| CommandError::InvalidInput(format!("configure {addr}: {e}")))?;
-    write_bounded(&mut stream, &line, Instant::now() + NETWORK_TIMEOUT)
+    let connect = || {
+        TcpStream::connect(addr)
+            .map_err(|e| CommandError::InvalidInput(format!("connect {addr}: {e}")))
+    };
+    let mut stream: Box<dyn tls::Transport> = match transport {
+        PeerTransport::MutualTls(config) => {
+            let host = expected_name
+                .or_else(|| {
+                    addr.rsplit_once(':').map(|(host, _)| {
+                        host.strip_prefix('[')
+                            .and_then(|host| host.strip_suffix(']'))
+                            .unwrap_or(host)
+                    })
+                })
+                .ok_or_else(|| {
+                    CommandError::InvalidInput(format!("missing host or port: {addr}"))
+                })?;
+            let name = ServerName::try_from(host.to_owned()).map_err(|_| {
+                CommandError::InvalidInput(format!("invalid TLS server name: {host}"))
+            })?;
+            let socket = connect()?;
+            Box::new(
+                tls::client_stream(
+                    socket,
+                    Arc::clone(config),
+                    name,
+                    Instant::now() + NETWORK_TIMEOUT,
+                )
+                .map_err(|e| {
+                    CommandError::InvalidInput(format!("TLS handshake with {addr}: {e}"))
+                })?,
+            )
+        }
+        #[cfg(test)]
+        PeerTransport::Plaintext => Box::new(tls::plaintext(connect()?)),
+    };
+    write_bounded(stream.as_mut(), &line, Instant::now() + NETWORK_TIMEOUT)
         .map_err(|e| CommandError::InvalidInput(format!("write {addr}: {e}")))?;
-    stream
-        .flush()
-        .map_err(|e| CommandError::InvalidInput(format!("flush {addr}: {e}")))?;
     let mut resp_line = String::new();
     read_bounded_line(
-        &mut stream,
+        stream.as_mut(),
         &mut resp_line,
         Instant::now() + NETWORK_TIMEOUT,
     )
@@ -127,7 +169,7 @@ fn serialize_json_line<T: Serialize>(value: &T, kind: &str) -> Result<Vec<u8>, C
 }
 
 fn write_bounded(
-    stream: &mut TcpStream,
+    stream: &mut dyn tls::Transport,
     mut bytes: &[u8],
     deadline: Instant,
 ) -> std::io::Result<()> {
@@ -139,7 +181,7 @@ fn write_bounded(
                 "response write deadline exceeded",
             ));
         }
-        stream.set_write_timeout(Some(remaining))?;
+        tls::set_deadline(stream, deadline)?;
         match stream.write(bytes) {
             Ok(0) => {
                 return Err(std::io::Error::new(
@@ -165,6 +207,8 @@ fn write_bounded(
             Err(error) => return Err(error),
         }
     }
+    tls::set_deadline(stream, deadline)?;
+    stream.flush()?;
     if Instant::now() > deadline {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -179,7 +223,7 @@ fn serialize_response(resp: &NetResponse) -> Result<Vec<u8>, CommandError> {
 }
 
 fn read_bounded_line(
-    stream: &mut TcpStream,
+    stream: &mut dyn tls::Transport,
     line: &mut String,
     deadline: Instant,
 ) -> std::io::Result<usize> {
@@ -193,7 +237,7 @@ fn read_bounded_line(
                 "request read deadline exceeded",
             ));
         }
-        stream.set_read_timeout(Some(remaining))?;
+        tls::set_deadline(stream, deadline)?;
         let read = stream.read(&mut buffer)?;
         if read == 0 && data.is_empty() {
             return Ok(0);
@@ -313,7 +357,12 @@ impl ConnectionRateLimiter {
     }
 }
 
-type ClientJob = (PathBuf, TcpStream, SyncSender<()>);
+type ClientJob = (
+    PathBuf,
+    TcpStream,
+    Option<Arc<rustls::ServerConfig>>,
+    SyncSender<()>,
+);
 
 fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
     loop {
@@ -325,8 +374,8 @@ fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
             receiver.recv()
         };
         match job {
-            Ok((data_dir, stream, slot_returner)) => {
-                if let Err(error) = handle_client(&data_dir, stream) {
+            Ok((data_dir, stream, config, slot_returner)) => {
+                if let Err(error) = handle_client_transport(&data_dir, stream, config) {
                     eprintln!("connection error: {error}");
                 }
                 let _ = slot_returner.try_send(());
@@ -344,7 +393,11 @@ fn spawn_client_workers(receiver: Receiver<ClientJob>) {
     }
 }
 
-pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
+pub fn serve(
+    data_dir: &Path,
+    listen: &str,
+    config: Arc<rustls::ServerConfig>,
+) -> Result<String, CommandError> {
     let listener = TcpListener::bind(listen)
         .map_err(|e| CommandError::InvalidInput(format!("bind {listen}: {e}")))?;
     let (sender, receiver) = mpsc::sync_channel(CLIENT_QUEUE_CAPACITY);
@@ -356,7 +409,7 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
             .map_err(|error| CommandError::InvalidInput(error.to_string()))?;
     }
     spawn_client_workers(receiver);
-    println!("CReamChain node listening on {listen}");
+    println!("CReamChain mTLS node listening on {listen}");
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -377,7 +430,12 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
                     continue;
                 }
                 let slot_returner = slots.clone();
-                if let Err(error) = sender.send((data_dir.to_path_buf(), stream, slot_returner)) {
+                if let Err(error) = sender.send((
+                    data_dir.to_path_buf(),
+                    stream,
+                    Some(Arc::clone(&config)),
+                    slot_returner,
+                )) {
                     let _ = slots.try_send(());
                     eprintln!("connection queue error: {error}");
                     break;
@@ -389,16 +447,37 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
     Ok("server stopped".to_string())
 }
 
-fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandError> {
-    stream
-        .set_read_timeout(Some(NETWORK_TIMEOUT))
-        .map_err(|e| CommandError::InvalidInput(format!("configure client: {e}")))?;
+#[cfg(test)]
+fn handle_client(data_dir: &Path, stream: TcpStream) -> Result<(), CommandError> {
+    handle_client_transport(data_dir, stream, None)
+}
+
+fn handle_client_transport(
+    data_dir: &Path,
+    stream: TcpStream,
+    config: Option<Arc<rustls::ServerConfig>>,
+) -> Result<(), CommandError> {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "?".into());
+    let mut stream: Box<dyn tls::Transport> = match config {
+        Some(config) => Box::new(
+            tls::server_stream(stream, config, Instant::now() + NETWORK_TIMEOUT).map_err(|e| {
+                CommandError::InvalidInput(format!("TLS handshake with {peer}: {e}"))
+            })?,
+        ),
+        #[cfg(test)]
+        None => Box::new(tls::plaintext(stream)),
+        #[cfg(not(test))]
+        None => {
+            return Err(CommandError::InvalidInput(
+                "missing server TLS configuration".into(),
+            ));
+        }
+    };
     let mut line = String::new();
-    let n = read_bounded_line(&mut stream, &mut line, Instant::now() + NETWORK_TIMEOUT)
+    let n = read_bounded_line(stream.as_mut(), &mut line, Instant::now() + NETWORK_TIMEOUT)
         .map_err(|e| CommandError::InvalidInput(e.to_string()))?;
     if n == 0 {
         return Ok(());
@@ -407,7 +486,7 @@ fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandEr
         .map_err(|e| CommandError::InvalidInput(format!("invalid request: {e}")))?;
     let resp = handle_request(data_dir, req);
     let out = serialize_response(&resp)?;
-    write_bounded(&mut stream, &out, Instant::now() + NETWORK_TIMEOUT)
+    write_bounded(stream.as_mut(), &out, Instant::now() + NETWORK_TIMEOUT)
         .map_err(|e| CommandError::InvalidInput(format!("write {peer}: {e}")))?;
     Ok(())
 }
@@ -617,7 +696,12 @@ pub fn cmd_peers_list(data_dir: &Path) -> Result<String, CommandError> {
         .join("\n"))
 }
 
-pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
+pub fn cmd_sync(
+    data_dir: &Path,
+    peer: &str,
+    transport: &PeerTransport,
+    expected_name: Option<&str>,
+) -> Result<String, CommandError> {
     let mut start = 0usize;
     let mut manifest = None;
     let mut revocations = None;
@@ -632,6 +716,8 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
                 start,
                 limit: MAX_BLOCKS_PER_CHAIN_PAGE,
             },
+            transport,
+            expected_name,
         )?;
         let NetResponse::Chain {
             manifest: page_manifest,
@@ -789,12 +875,21 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
     Ok(format!("Synced from {peer}. New height: {new_height}"))
 }
 
-pub fn cmd_broadcast_tx(data_dir: &Path, tx: Transaction) -> Result<String, CommandError> {
+pub fn cmd_broadcast_tx(
+    data_dir: &Path,
+    tx: Transaction,
+    transport: &PeerTransport,
+) -> Result<String, CommandError> {
     let state = storage::load_state(data_dir)?;
     let mut ok = 0usize;
     let mut errs = Vec::new();
     for peer in &state.peers {
-        match send_request(peer, &NetRequest::SubmitTx { tx: tx.clone() }) {
+        match send_request(
+            peer,
+            &NetRequest::SubmitTx { tx: tx.clone() },
+            transport,
+            None,
+        ) {
             Ok(NetResponse::Ok { .. }) => ok += 1,
             Ok(NetResponse::Error { message }) => errs.push(format!("{peer}: {message}")),
             Ok(other) => errs.push(format!("{peer}: unexpected {other:?}")),
@@ -808,7 +903,11 @@ pub fn cmd_broadcast_tx(data_dir: &Path, tx: Transaction) -> Result<String, Comm
     ))
 }
 
-pub fn cmd_broadcast_block(data_dir: &Path, block: Block) -> Result<String, CommandError> {
+pub fn cmd_broadcast_block(
+    data_dir: &Path,
+    block: Block,
+    transport: &PeerTransport,
+) -> Result<String, CommandError> {
     let state = storage::load_state(data_dir)?;
     let cert = state.node.certificate.clone().ok_or_else(|| {
         CommandError::InvalidInput("local node has no certificate to broadcast block".into())
@@ -823,6 +922,8 @@ pub fn cmd_broadcast_block(data_dir: &Path, block: Block) -> Result<String, Comm
                 proposer_role: state.node.role,
                 proposer_cert: cert.clone(),
             },
+            transport,
+            None,
         ) {
             Ok(NetResponse::Ok { .. }) => ok += 1,
             Ok(NetResponse::Error { message }) => errs.push(format!("{peer}: {message}")),
@@ -980,7 +1081,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(address).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
+        let mut server = tls::plaintext(listener.accept().unwrap().0);
         let writer = thread::spawn(move || {
             for _ in 0..4 {
                 if client.write_all(b"{").is_err() {
@@ -1011,7 +1112,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let _client = TcpStream::connect(address).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
+        let mut server = tls::plaintext(listener.accept().unwrap().0);
         let deadline = Instant::now() - Duration::from_millis(1);
         let error = write_bounded(&mut server, b"response", deadline).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -1031,10 +1132,10 @@ mod tests {
         let (slots, _available_slots) = mpsc::sync_channel(MAX_ACTIVE_CLIENTS);
         spawn_client_workers(receiver);
         sender
-            .send((PathBuf::from("unused"), first_stream, slots.clone()))
+            .send((PathBuf::from("unused"), first_stream, None, slots.clone()))
             .unwrap();
         sender
-            .send((PathBuf::from("unused"), second_stream, slots.clone()))
+            .send((PathBuf::from("unused"), second_stream, None, slots.clone()))
             .unwrap();
 
         let mut second_client = second_client;
@@ -1138,7 +1239,7 @@ mod tests {
         seed_shared_ca(&dir_a, &dir_b);
         init_validator(&dir_a, "node-a", "serial-a");
         init_validator(&dir_b, "node-b", "serial-b");
-        commands::cmd_propose_block(&dir_a, 150, 0, true, false).unwrap();
+        commands::cmd_propose_block(&dir_a, 150, 0, true, None).unwrap();
         let source = storage::load_state(&dir_a).unwrap();
         let block = source.chain.last().unwrap().clone();
         let certificate = source.node.certificate.unwrap();
@@ -1235,7 +1336,7 @@ mod tests {
                 tx.sign(&signer);
                 submit_tx_internal(&source, tx).unwrap();
             }
-            commands::cmd_propose_block(&source, 150 + height, 0, false, false).unwrap();
+            commands::cmd_propose_block(&source, 150 + height, 0, false, None).unwrap();
         }
         let expected = storage::load_state(&source).unwrap();
         assert!(limits::chain_size(&expected.chain).unwrap() > MAX_JSON_LINE_BYTES);
@@ -1247,7 +1348,13 @@ mod tests {
                 handle_client(&source_for_server, listener.accept().unwrap().0).unwrap();
             }
         });
-        let result = cmd_sync(&target, &address.to_string()).unwrap();
+        let result = cmd_sync(
+            &target,
+            &address.to_string(),
+            &PeerTransport::Plaintext,
+            None,
+        )
+        .unwrap();
         server.join().unwrap();
         assert!(result.contains("New height: 3"));
         assert_eq!(storage::load_state(&target).unwrap().chain, expected.chain);
@@ -1275,11 +1382,11 @@ mod tests {
                 amount: tx.amount,
                 nonce: tx.nonce,
                 signature: tx.signature,
-                broadcast: false,
+                broadcast: None,
             },
         )
         .unwrap();
-        commands::cmd_propose_block(&dir_a, 150, 0, false, false).unwrap();
+        commands::cmd_propose_block(&dir_a, 150, 0, false, None).unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1291,7 +1398,7 @@ mod tests {
         });
 
         thread::sleep(Duration::from_millis(50));
-        let msg = commands::cmd_sync(&dir_b, &addr).unwrap();
+        let msg = commands::cmd_sync(&dir_b, &addr, &PeerTransport::Plaintext, None).unwrap();
         assert!(msg.contains("New height: 1"));
 
         let b = storage::load_state(&dir_b).unwrap();
@@ -1310,7 +1417,7 @@ mod tests {
         seed_shared_ca(&local_dir, &peer_dir);
         init_validator(&local_dir, "node-local", "serial-local");
         init_validator(&peer_dir, "node-peer", "serial-peer");
-        commands::cmd_propose_block(&local_dir, 150, 0, true, false).unwrap();
+        commands::cmd_propose_block(&local_dir, 150, 0, true, None).unwrap();
 
         let mut peer_state = storage::load_state(&peer_dir).unwrap();
         peer_state
@@ -1341,7 +1448,8 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(50));
 
-        let result = commands::cmd_sync(&local_dir, &address).unwrap();
+        let result =
+            commands::cmd_sync(&local_dir, &address, &PeerTransport::Plaintext, None).unwrap();
         assert!(result.contains("revocations updated"));
         let local_state = storage::load_state(&local_dir).unwrap();
         assert_eq!(local_state.chain.len(), 2);
@@ -1357,7 +1465,7 @@ mod tests {
         seed_shared_ca(&local_dir, &peer_dir);
         init_validator(&local_dir, "node-local", "serial-local");
         init_validator(&peer_dir, "node-peer", "serial-peer");
-        commands::cmd_propose_block(&local_dir, 150, 0, true, false).unwrap();
+        commands::cmd_propose_block(&local_dir, 150, 0, true, None).unwrap();
         let mut local_state = storage::load_state(&local_dir).unwrap();
         local_state
             .revocations
@@ -1388,7 +1496,8 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
 
         let before = storage::load_state(&local_dir).unwrap();
-        let error = commands::cmd_sync(&local_dir, &address).unwrap_err();
+        let error =
+            commands::cmd_sync(&local_dir, &address, &PeerTransport::Plaintext, None).unwrap_err();
         assert!(error.to_string().contains("omits or changes"));
         let after = storage::load_state(&local_dir).unwrap();
         assert_eq!(after.revocations, before.revocations);
@@ -1419,13 +1528,13 @@ mod tests {
                     amount: transaction.amount,
                     nonce: transaction.nonce,
                     signature: transaction.signature,
-                    broadcast: false,
+                    broadcast: None,
                 },
             )
             .unwrap();
-            commands::cmd_propose_block(dir, 150, 0, false, false).unwrap();
+            commands::cmd_propose_block(dir, 150, 0, false, None).unwrap();
         }
-        commands::cmd_propose_block(&peer_dir, 160, 1, true, false).unwrap();
+        commands::cmd_propose_block(&peer_dir, 160, 1, true, None).unwrap();
 
         let before = storage::load_state(&local_dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1438,7 +1547,8 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(50));
 
-        let error = commands::cmd_sync(&local_dir, &address).unwrap_err();
+        let error =
+            commands::cmd_sync(&local_dir, &address, &PeerTransport::Plaintext, None).unwrap_err();
         assert!(error.to_string().contains("does not extend local history"));
         let after = storage::load_state(&local_dir).unwrap();
         assert_eq!(after.chain, before.chain);
@@ -1466,7 +1576,7 @@ mod tests {
         });
 
         thread::sleep(Duration::from_millis(50));
-        let err = commands::cmd_sync(&dir_b, &addr).unwrap_err();
+        let err = commands::cmd_sync(&dir_b, &addr, &PeerTransport::Plaintext, None).unwrap_err();
         assert!(err.to_string().contains("manifest mismatch"));
 
         let _ = fs::remove_dir_all(dir_a);
@@ -1491,7 +1601,7 @@ mod tests {
         });
 
         thread::sleep(Duration::from_millis(50));
-        let err = commands::cmd_sync(&dir_b, &addr).unwrap_err();
+        let err = commands::cmd_sync(&dir_b, &addr, &PeerTransport::Plaintext, None).unwrap_err();
         assert!(err.to_string().contains("manifest mismatch"));
 
         let _ = fs::remove_dir_all(dir_a);
