@@ -547,9 +547,15 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
             local.height()
         ));
     }
-    if remote.blocks().first().map(|b| &b.hash) != local.blocks().first().map(|b| &b.hash) {
+    if remote.blocks().len() < local.blocks().len()
+        || local
+            .blocks()
+            .iter()
+            .zip(remote.blocks())
+            .any(|(local_block, remote_block)| local_block.hash != remote_block.hash)
+    {
         return Err(CommandError::InvalidInput(
-            "peer genesis hash mismatch".into(),
+            "peer chain does not extend local history; refusing implicit reorganization".into(),
         ));
     }
     let new_height = remote.height();
@@ -935,6 +941,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir_a);
         let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn sync_rejects_longer_divergent_chain_without_mutating_state() {
+        let local_dir = temp_dir("sync_divergent_local");
+        let peer_dir = temp_dir("sync_divergent_peer");
+        seed_shared_ca(&local_dir, &peer_dir);
+        init_validator(&local_dir, "node-local", "serial-local");
+        init_validator(&peer_dir, "node-peer", "serial-peer");
+
+        for (dir, recipient) in [(&local_dir, "local-branch"), (&peer_dir, "peer-branch")] {
+            let signer = generate_signing_key().unwrap();
+            let mut transaction =
+                Transaction::new(format!("tx-{recipient}"), "", recipient, 1, 1, "");
+            transaction.sign(&signer);
+            commands::cmd_submit_tx(
+                dir,
+                SubmitTxArgs {
+                    id: transaction.id,
+                    from: transaction.from,
+                    to: transaction.to,
+                    amount: transaction.amount,
+                    nonce: transaction.nonce,
+                    signature: transaction.signature,
+                    broadcast: false,
+                },
+            )
+            .unwrap();
+            commands::cmd_propose_block(dir, 150, 0, false, false).unwrap();
+        }
+        commands::cmd_propose_block(&peer_dir, 160, 1, true, false).unwrap();
+
+        let before = storage::load_state(&local_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let peer_dir_clone = peer_dir.clone();
+        thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = super::handle_client(&peer_dir_clone, stream);
+            }
+        });
+        thread::sleep(Duration::from_millis(50));
+
+        let error = commands::cmd_sync(&local_dir, &address).unwrap_err();
+        assert!(error.to_string().contains("does not extend local history"));
+        let after = storage::load_state(&local_dir).unwrap();
+        assert_eq!(after.chain, before.chain);
+        assert_eq!(after.revocations, before.revocations);
+        assert_eq!(after.mempool, before.mempool);
+        let _ = fs::remove_dir_all(local_dir);
+        let _ = fs::remove_dir_all(peer_dir);
     }
 
     #[test]
