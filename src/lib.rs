@@ -5,7 +5,9 @@
 
 pub mod auth;
 pub mod chain;
+pub mod commands;
 pub mod model;
+pub mod storage;
 
 pub use auth::{
     AuthorizationError, NodeCertificate, NodeIdentity, NodeRole, RevocationList, RevocationRecord,
@@ -13,6 +15,9 @@ pub use auth::{
 };
 pub use chain::{Blockchain, make_genesis_block};
 pub use model::{Block, BlockHeader, ChainError, Transaction};
+pub use storage::{
+    InitConfig, NodeState, StorageError, init_state, load_state, save_state, state_path,
+};
 
 /// Returns the node product name used by the CLI.
 pub fn product_name() -> &'static str {

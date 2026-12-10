@@ -1,6 +1,7 @@
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeRole {
     /// Validator/miner node authorized by an internal CA certificate.
     AuthorizedValidator,
@@ -12,7 +13,7 @@ pub enum NodeRole {
 ///
 /// NOTE: Cryptographic signature verification is not implemented yet.
 /// This is a domain-model placeholder for policy checks and tests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCertificate {
     pub node_id: String,
     pub issuer_ca_id: String,
@@ -29,14 +30,14 @@ impl NodeCertificate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationRecord {
     pub serial: String,
     pub revoked_at: u64,
     pub reason: String,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationList {
     revoked_serials: BTreeSet<String>,
 }
@@ -55,7 +56,7 @@ impl RevocationList {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeIdentity {
     pub node_id: String,
     pub role: NodeRole,
