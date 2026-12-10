@@ -1,9 +1,10 @@
 use crate::auth::{NodeCertificate, NodeIdentity, NodeRole, RevocationList};
-use crate::chain::{Blockchain, make_genesis_block};
+use crate::chain::Blockchain;
 use crate::crypto::{
     CryptoError, generate_signing_key, sign_payload_hex, signing_key_from_hex, signing_key_to_hex,
     verifying_key_to_hex,
 };
+use crate::manifest::NetworkManifest;
 use crate::model::{Block, Transaction};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -15,8 +16,7 @@ pub const NODE_KEY_FILE_NAME: &str = "node.key";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeState {
-    pub trusted_ca_id: String,
-    pub trusted_ca_public_key: String,
+    pub manifest: NetworkManifest,
     pub node: NodeIdentity,
     pub revocations: RevocationList,
     pub chain: Vec<Block>,
@@ -27,16 +27,24 @@ pub struct NodeState {
 
 impl NodeState {
     pub fn blockchain(&self) -> Result<Blockchain, crate::model::ChainError> {
+        self.manifest
+            .validate()
+            .map_err(crate::model::ChainError::InvalidManifest)?;
+        let genesis = self
+            .chain
+            .first()
+            .ok_or(crate::model::ChainError::EmptyChain)?;
+        self.manifest
+            .validate_genesis(genesis)
+            .map_err(crate::model::ChainError::InvalidManifest)?;
         Blockchain::from_blocks(
-            self.trusted_ca_id.clone(),
-            self.trusted_ca_public_key.clone(),
+            self.manifest.trusted_ca_id.clone(),
+            self.manifest.trusted_ca_public_key.clone(),
             self.chain.clone(),
         )
     }
 
     pub fn replace_chain(&mut self, chain: Blockchain) {
-        self.trusted_ca_id = chain.trusted_ca_id().to_string();
-        self.trusted_ca_public_key = chain.trusted_ca_public_key().to_string();
         self.chain = chain.into_blocks();
     }
 }
@@ -152,6 +160,8 @@ pub struct InitConfig {
     pub cert_not_before: u64,
     pub cert_not_after: u64,
     pub timestamp: u64,
+    pub network_id: String,
+    pub chain_id: String,
 }
 
 pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, StorageError> {
@@ -206,30 +216,19 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
         certificate,
     };
 
-    let tmp_header = crate::model::BlockHeader {
-        index: 0,
-        prev_hash: "GENESIS".to_string(),
-        timestamp: config.timestamp,
-        tx_root: crate::model::Block::calculate_tx_root(&[]),
-        proposer_node_id: config.node_id.clone(),
-        proposer_public_key: node_public_key.clone(),
-        nonce: 0,
-    };
-    let genesis_sig = sign_payload_hex(
-        &node_signing,
-        &crate::model::Block::signing_payload(&tmp_header),
-    );
-    let genesis = make_genesis_block(
-        config.timestamp,
-        &config.node_id,
-        node_public_key,
-        genesis_sig,
-    );
-
-    let chain = Blockchain::new(config.trusted_ca_id.clone(), ca_public_key.clone(), genesis)?;
+    let mut manifest = NetworkManifest::new(config.trusted_ca_id, ca_public_key);
+    manifest.network_id = config.network_id;
+    manifest.chain_id = config.chain_id;
+    manifest.genesis_hash = manifest.expected_genesis().hash;
+    manifest.validate().map_err(StorageError::InvalidState)?;
+    let genesis = manifest.expected_genesis();
+    let chain = Blockchain::new(
+        manifest.trusted_ca_id.clone(),
+        manifest.trusted_ca_public_key.clone(),
+        genesis,
+    )?;
     let state = NodeState {
-        trusted_ca_id: config.trusted_ca_id,
-        trusted_ca_public_key: ca_public_key,
+        manifest,
         node,
         revocations: RevocationList::new(),
         chain: chain.into_blocks(),
@@ -287,11 +286,13 @@ mod tests {
                 cert_not_before: 0,
                 cert_not_after: 1000,
                 timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
             },
         )
         .unwrap();
         assert_eq!(state.chain.len(), 1);
-        assert!(!state.trusted_ca_public_key.is_empty());
+        assert!(!state.manifest.trusted_ca_public_key.is_empty());
         assert!(state.node.public_key.is_some());
         assert!(ca_key_path(&dir).exists());
         assert!(node_key_path(&dir).exists());
@@ -311,6 +312,8 @@ mod tests {
             cert_not_before: 0,
             cert_not_after: 1000,
             timestamp: 100,
+            network_id: "creamchain-local".into(),
+            chain_id: "creamchain-main".into(),
         };
         init_state(&dir, cfg.clone()).unwrap();
         let err = init_state(&dir, cfg).unwrap_err();
@@ -331,6 +334,8 @@ mod tests {
                 cert_not_before: 0,
                 cert_not_after: 1000,
                 timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
             },
         )
         .unwrap();

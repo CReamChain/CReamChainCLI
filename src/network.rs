@@ -37,8 +37,7 @@ pub enum NetResponse {
         peers: usize,
     },
     Chain {
-        trusted_ca_id: String,
-        trusted_ca_public_key: String,
+        manifest: crate::manifest::NetworkManifest,
         blocks: Vec<Block>,
     },
     Ok {
@@ -136,8 +135,7 @@ fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
         },
         NetRequest::GetChain => match storage::load_state(data_dir) {
             Ok(s) => NetResponse::Chain {
-                trusted_ca_id: s.trusted_ca_id,
-                trusted_ca_public_key: s.trusted_ca_public_key,
+                manifest: s.manifest,
                 blocks: s.chain,
             },
             Err(e) => NetResponse::Error {
@@ -225,8 +223,8 @@ fn push_block_internal(
     };
     can_sign_blocks(
         &proposer,
-        &state.trusted_ca_id,
-        &state.trusted_ca_public_key,
+        &state.manifest.trusted_ca_id,
+        &state.manifest.trusted_ca_public_key,
         &state.revocations,
         now,
     )
@@ -272,28 +270,30 @@ pub fn cmd_peers_list(data_dir: &Path) -> Result<String, CommandError> {
 
 pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
     let resp = send_request(peer, &NetRequest::GetChain)?;
-    let NetResponse::Chain {
-        trusted_ca_id,
-        trusted_ca_public_key,
-        blocks,
-    } = resp
-    else {
+    let NetResponse::Chain { manifest, blocks } = resp else {
         return Err(CommandError::InvalidInput(format!(
             "unexpected response from {peer}"
         )));
     };
     let mut state = storage::load_state(data_dir)?;
-    if state.trusted_ca_id != trusted_ca_id || state.trusted_ca_public_key != trusted_ca_public_key
-    {
+    if state.manifest != manifest {
         return Err(CommandError::InvalidInput(
-            "peer chain trust config mismatch".into(),
+            "peer network manifest mismatch".into(),
         ));
     }
     let remote = crate::chain::Blockchain::from_blocks(
-        trusted_ca_id,
-        trusted_ca_public_key,
+        manifest.trusted_ca_id.clone(),
+        manifest.trusted_ca_public_key.clone(),
         blocks.clone(),
     )?;
+    manifest
+        .validate_genesis(
+            remote
+                .blocks()
+                .first()
+                .expect("validated chain is non-empty"),
+        )
+        .map_err(CommandError::InvalidInput)?;
     let local = state.blockchain()?;
     if remote.height() <= local.height() {
         return Ok(format!(
@@ -301,12 +301,7 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
             local.height()
         ));
     }
-    // MVP bootstrap rule: if local node is still at genesis-only height, allow replacing local
-    // genesis/chain with peer's chain when trust config matches. This enables multi-node setup
-    // where nodes share the same CA but were initialized separately.
-    if local.height() > 0
-        && remote.blocks().first().map(|b| &b.hash) != local.blocks().first().map(|b| &b.hash)
-    {
+    if remote.blocks().first().map(|b| &b.hash) != local.blocks().first().map(|b| &b.hash) {
         return Err(CommandError::InvalidInput(
             "peer genesis hash mismatch".into(),
         ));
@@ -406,6 +401,16 @@ mod tests {
     }
 
     fn init_validator(dir: &Path, node_id: &str, serial: &str) {
+        init_validator_on_network(dir, node_id, serial, "creamchain-local", "creamchain-main");
+    }
+
+    fn init_validator_on_network(
+        dir: &Path,
+        node_id: &str,
+        serial: &str,
+        network_id: &str,
+        chain_id: &str,
+    ) {
         commands::cmd_init(
             dir,
             InitArgs {
@@ -416,6 +421,8 @@ mod tests {
                 cert_not_before: 0,
                 cert_not_after: u64::MAX,
                 timestamp: 100,
+                network_id: network_id.into(),
+                chain_id: chain_id.into(),
             },
         )
         .unwrap();
@@ -461,6 +468,56 @@ mod tests {
         let a = storage::load_state(&dir_a).unwrap();
         assert_eq!(b.chain.len(), a.chain.len());
         assert_eq!(b.chain.last().unwrap().hash, a.chain.last().unwrap().hash);
+
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn sync_rejects_different_network_manifest() {
+        let dir_a = temp_dir("manifest_a");
+        let dir_b = temp_dir("manifest_b");
+        seed_shared_ca(&dir_a, &dir_b);
+        init_validator_on_network(&dir_a, "node-a", "s-a", "network-a", "chain-a");
+        init_validator_on_network(&dir_b, "node-b", "s-b", "network-b", "chain-a");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let dir_a_clone = dir_a.clone();
+        thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = super::handle_client(&dir_a_clone, stream);
+            }
+        });
+
+        thread::sleep(Duration::from_millis(50));
+        let err = commands::cmd_sync(&dir_b, &addr).unwrap_err();
+        assert!(err.to_string().contains("manifest mismatch"));
+
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn sync_rejects_different_chain_id() {
+        let dir_a = temp_dir("chain_a");
+        let dir_b = temp_dir("chain_b");
+        seed_shared_ca(&dir_a, &dir_b);
+        init_validator_on_network(&dir_a, "node-a", "s-a", "creamchain-local", "chain-a");
+        init_validator_on_network(&dir_b, "node-b", "s-b", "creamchain-local", "chain-b");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let dir_a_clone = dir_a.clone();
+        thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = super::handle_client(&dir_a_clone, stream);
+            }
+        });
+
+        thread::sleep(Duration::from_millis(50));
+        let err = commands::cmd_sync(&dir_b, &addr).unwrap_err();
+        assert!(err.to_string().contains("manifest mismatch"));
 
         let _ = fs::remove_dir_all(dir_a);
         let _ = fs::remove_dir_all(dir_b);

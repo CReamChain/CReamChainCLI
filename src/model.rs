@@ -128,6 +128,7 @@ pub enum ChainError {
     UnauthorizedProposer { node_id: String, reason: String },
     MissingProposerSignature { index: u64 },
     InvalidBlockSignature { index: u64, reason: String },
+    InvalidManifest(String),
 }
 
 impl Display for ChainError {
@@ -151,6 +152,7 @@ impl Display for ChainError {
             Self::InvalidBlockSignature { index, reason } => {
                 write!(f, "invalid block signature at block {index}: {reason}")
             }
+            Self::InvalidManifest(reason) => write!(f, "invalid network manifest: {reason}"),
         }
     }
 }

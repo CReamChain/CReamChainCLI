@@ -1,5 +1,6 @@
 use crate::auth::{NodeIdentity, RevocationList, can_sign_blocks};
 use crate::crypto::verify_payload_hex;
+use crate::manifest::{GENESIS_NODE_ID, GENESIS_PUBLIC_KEY, GENESIS_SIGNATURE};
 use crate::model::{Block, BlockHeader, ChainError, Transaction};
 
 #[derive(Debug, Clone)]
@@ -104,6 +105,13 @@ impl Blockchain {
             });
         }
 
+        if block.header.index == 0
+            && block.header.proposer_node_id == GENESIS_NODE_ID
+            && block.header.proposer_public_key == GENESIS_PUBLIC_KEY
+            && block.proposer_signature == GENESIS_SIGNATURE
+        {
+            return Ok(());
+        }
         verify_payload_hex(
             &block.header.proposer_public_key,
             &Block::signing_payload(&block.header),

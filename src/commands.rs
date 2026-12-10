@@ -18,6 +18,8 @@ pub struct InitArgs {
     pub cert_not_before: u64,
     pub cert_not_after: u64,
     pub timestamp: u64,
+    pub network_id: String,
+    pub chain_id: String,
 }
 
 pub struct SubmitTxArgs {
@@ -64,6 +66,8 @@ pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError>
             cert_not_before: args.cert_not_before,
             cert_not_after: args.cert_not_after,
             timestamp: args.timestamp,
+            network_id: args.network_id,
+            chain_id: args.chain_id,
         },
     )?;
     Ok(format!(
@@ -72,7 +76,7 @@ pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError>
         state.node.role,
         storage::state_path(data_dir).display(),
         state.chain.len().saturating_sub(1),
-        state.trusted_ca_public_key
+        state.manifest.trusted_ca_public_key
     ))
 }
 
@@ -83,8 +87,8 @@ pub fn cmd_status(data_dir: &Path) -> Result<String, CommandError> {
         "Node: {}\nRole: {:?}\nTrusted CA: {}\nTrusted CA pubkey: {}\nNode pubkey: {}\nHeight: {}\nBlocks: {}\nMempool: {}\nPeers: {}\nTip hash: {}",
         state.node.node_id,
         state.node.role,
-        state.trusted_ca_id,
-        state.trusted_ca_public_key,
+        state.manifest.trusted_ca_id,
+        state.manifest.trusted_ca_public_key,
         state.node.public_key.clone().unwrap_or_default(),
         chain.height(),
         chain.blocks().len(),
@@ -233,6 +237,8 @@ mod tests {
                 cert_not_before: 0,
                 cert_not_after: 1000,
                 timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
             },
         )
         .unwrap();
@@ -251,6 +257,8 @@ mod tests {
                 cert_not_before: 0,
                 cert_not_after: 1000,
                 timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
             },
         )
         .unwrap();
@@ -301,6 +309,8 @@ mod tests {
                 cert_not_before: 0,
                 cert_not_after: 1000,
                 timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
             },
         )
         .unwrap();

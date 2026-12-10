@@ -36,6 +36,10 @@ enum Commands {
         cert_not_after: u64,
         #[arg(long, default_value_t = 1_700_000_000)]
         timestamp: u64,
+        #[arg(long, default_value = "creamchain-local")]
+        network_id: String,
+        #[arg(long, default_value = "creamchain-main")]
+        chain_id: String,
     },
     /// Show node/chain status
     Status,
@@ -116,6 +120,8 @@ fn main() {
             cert_not_before,
             cert_not_after,
             timestamp,
+            network_id,
+            chain_id,
         } => commands::cmd_init(
             &cli.data_dir,
             InitArgs {
@@ -126,6 +132,8 @@ fn main() {
                 cert_not_before,
                 cert_not_after,
                 timestamp,
+                network_id,
+                chain_id,
             },
         ),
         Commands::Status => commands::cmd_status(&cli.data_dir),
