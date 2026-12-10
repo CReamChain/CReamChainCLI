@@ -139,7 +139,10 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
 pub fn save_state(data_dir: &Path, state: &NodeState) -> Result<(), StorageError> {
     fs::create_dir_all(data_dir)?;
     let raw = serde_json::to_string_pretty(state)?;
-    fs::write(state_path(data_dir), raw)?;
+    let path = state_path(data_dir);
+    let temp_path = path.with_extension("json.tmp");
+    fs::write(&temp_path, raw)?;
+    fs::rename(temp_path, path)?;
     Ok(())
 }
 

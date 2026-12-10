@@ -1,12 +1,18 @@
 use crate::auth::{NodeCertificate, NodeIdentity, NodeRole, can_sign_blocks};
 use crate::commands::CommandError;
 use crate::model::{Block, Transaction};
-use crate::storage;
+use crate::storage::{self, NodeState};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
+const MAX_BLOCK_TRANSACTIONS: usize = 10_000;
+const MAX_CHAIN_BLOCKS: usize = 100_000;
+const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -55,17 +61,75 @@ pub fn send_request(addr: &str, req: &NetRequest) -> Result<NetResponse, Command
         serde_json::to_string(req).map_err(|e| CommandError::InvalidInput(e.to_string()))?;
     line.push('\n');
     stream
+        .set_read_timeout(Some(NETWORK_TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(NETWORK_TIMEOUT)))
+        .map_err(|e| CommandError::InvalidInput(format!("configure {addr}: {e}")))?;
+    if line.len() > MAX_JSON_LINE_BYTES {
+        return Err(CommandError::InvalidInput(
+            "request exceeds JSON line limit".into(),
+        ));
+    }
+    stream
         .write_all(line.as_bytes())
         .map_err(|e| CommandError::InvalidInput(format!("write {addr}: {e}")))?;
-    stream.flush().ok();
+    stream
+        .flush()
+        .map_err(|e| CommandError::InvalidInput(format!("flush {addr}: {e}")))?;
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
+    read_bounded_line(&mut reader, &mut resp_line)
         .map_err(|e| CommandError::InvalidInput(format!("read {addr}: {e}")))?;
     let resp: NetResponse = serde_json::from_str(resp_line.trim())
         .map_err(|e| CommandError::InvalidInput(format!("invalid response from {addr}: {e}")))?;
     Ok(resp)
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
+    let mut bytes = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(bytes);
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        bytes = bytes.saturating_add(take);
+        if bytes > MAX_JSON_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "JSON line exceeds configured limit",
+            ));
+        }
+        let chunk = &available[..take];
+        line.push_str(&String::from_utf8_lossy(chunk));
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn validate_network_limits(state: &NodeState) -> Result<(), CommandError> {
+    if state.chain.len() > MAX_CHAIN_BLOCKS {
+        return Err(CommandError::InvalidInput(
+            "chain exceeds configured block limit".into(),
+        ));
+    }
+    if state.mempool.len() > MAX_MEMPOOL_TRANSACTIONS {
+        return Err(CommandError::InvalidInput(
+            "mempool exceeds configured transaction limit".into(),
+        ));
+    }
+    if state
+        .chain
+        .iter()
+        .any(|block| block.transactions.len() > MAX_BLOCK_TRANSACTIONS)
+    {
+        return Err(CommandError::InvalidInput(
+            "block exceeds configured transaction limit".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
@@ -86,6 +150,10 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
 }
 
 fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandError> {
+    stream
+        .set_read_timeout(Some(NETWORK_TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(NETWORK_TIMEOUT)))
+        .map_err(|e| CommandError::InvalidInput(format!("configure client: {e}")))?;
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -96,8 +164,7 @@ fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandEr
             .map_err(|e| CommandError::InvalidInput(e.to_string()))?,
     );
     let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
+    let n = read_bounded_line(&mut reader, &mut line)
         .map_err(|e| CommandError::InvalidInput(e.to_string()))?;
     if n == 0 {
         return Ok(());
@@ -134,9 +201,14 @@ fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
             },
         },
         NetRequest::GetChain => match storage::load_state(data_dir) {
-            Ok(s) => NetResponse::Chain {
-                manifest: s.manifest,
-                blocks: s.chain,
+            Ok(s) => match validate_network_limits(&s) {
+                Ok(()) => NetResponse::Chain {
+                    manifest: s.manifest,
+                    blocks: s.chain,
+                },
+                Err(e) => NetResponse::Error {
+                    message: e.to_string(),
+                },
             },
             Err(e) => NetResponse::Error {
                 message: e.to_string(),
@@ -175,6 +247,12 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
         ));
     }
     let mut state = storage::load_state(data_dir)?;
+    validate_network_limits(&state)?;
+    if state.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
+        return Err(CommandError::InvalidInput(
+            "mempool transaction limit reached".into(),
+        ));
+    }
     if state.mempool.iter().any(|t| t.id == tx.id) {
         return Ok(format!(
             "Transaction '{}' already in mempool (idempotent)",
@@ -198,8 +276,14 @@ fn push_block_internal(
     proposer_cert: NodeCertificate,
 ) -> Result<String, CommandError> {
     let mut state = storage::load_state(data_dir)?;
+    validate_network_limits(&state)?;
     let mut chain = state.blockchain()?;
     let height = block.header.index;
+    if block.transactions.len() > MAX_BLOCK_TRANSACTIONS {
+        return Err(CommandError::InvalidInput(
+            "block transaction limit exceeded".into(),
+        ));
+    }
 
     if chain.tip().hash == block.hash {
         return Ok(format!("Block {} already present (tip)", height));
