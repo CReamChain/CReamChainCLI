@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 DATA_DIR="${DATA_DIR:-/data}"
@@ -24,9 +24,18 @@ for file in "$TLS_CA_FILE" "$TLS_CERT_FILE" "$TLS_KEY_FILE"; do
     exit 1
   fi
 done
-tls_args=(--tls-ca "$TLS_CA_FILE" --tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_FILE")
-
 mkdir -p "$DATA_DIR"
+if [[ -L "$TLS_KEY_FILE" ]]; then
+  echo "[entrypoint] TLS private key source must not be a symlink" >&2
+  exit 1
+fi
+TLS_KEY_RUNTIME="$DATA_DIR/tls.key"
+tls_key_tmp="$(mktemp "$DATA_DIR/.tls.key.XXXXXX")"
+trap 'rm -f -- "$tls_key_tmp"' EXIT
+install -m 0600 "$TLS_KEY_FILE" "$tls_key_tmp"
+mv -fT -- "$tls_key_tmp" "$TLS_KEY_RUNTIME"
+trap - EXIT
+tls_args=(--tls-ca "$TLS_CA_FILE" --tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_RUNTIME")
 if [[ "$ROLE" == validator && ! -f "$DATA_DIR/node.key" ]]; then
   install -m 0600 "$NODE_PRIVATE_KEY_FILE" "$DATA_DIR/node.key"
 fi
@@ -39,6 +48,7 @@ if [[ ! -f "$DATA_DIR/state.json" ]]; then
     --revocation-list-file "$REVOCATION_LIST_FILE")
   if [[ "$ROLE" == validator ]]; then
     NODE_IDENTITY="$(<"$NODE_IDENTITY_FILE")"
+    NODE_IDENTITY="${NODE_IDENTITY%$'\r'}"
     IFS='|' read -r provisioned_node_id provisioned_role provisioned_serial provisioned_not_before provisioned_not_after <<< "$NODE_IDENTITY"
     if [[ "$provisioned_node_id" != "$NODE_ID" || "$provisioned_role" != "$ROLE" ]]; then
       echo "[entrypoint] node identity material does not match configured NODE_ID/ROLE" >&2

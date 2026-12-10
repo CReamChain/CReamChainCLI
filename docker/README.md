@@ -18,7 +18,7 @@ Before starting, provision these files outside the node containers:
 - `provisioning/tls/ca.pem` - transport CA certificate used to verify peer certificates.
 - `provisioning/tls/node-1/cert.pem`, `node-1/key.pem`, and equivalent `node-2`/`node-3` files - per-node TLS certificate and private key. Certificates must contain the node hostname in SAN (`node1`, `node2`, or `node3`) for compose peer addresses.
 
-The compose mounts each node's provisioning directory into its own container, so use distinct matching certificates and keys. The entrypoint copies each node key into its writable data volume with mode `0600`; keep provisioning directories private on the Docker host.
+The compose mounts each node's provisioning directory into its own container, so use distinct matching certificates and keys. The entrypoint copies the validator signing key into its data volume and refreshes `/data/tls.key` from the mounted transport key at startup, both with mode `0600`. Keep provisioning directories and data volumes private on the Docker host.
 
 The CLI does not yet include a CA/provisioning utility. Generate and sign this material in a separate trusted CA workflow. `init --provision-local-ca` is an explicit development-only mode and must not be used for validator deployments. The transport CA and node TLS keys are separate from the block-signing CA and node keys. Each container mounts only the public transport CA certificate and its own TLS directory. Provisioning files are excluded from the Docker build context.
 
@@ -46,18 +46,19 @@ docker compose exec node3 creamchain-cli --data-dir /data status
 Submit tx to node1 and broadcast to configured peers. Provide the sender's Ed25519 public key in hex and a signature over the canonical transaction payload:
 ```powershell
 # No transaction signing CLI is provided yet. Create the sender key/signature with a trusted offline tool.
-docker compose exec node1 creamchain-cli --data-dir /data submit-tx --id tx1 --from "<sender-public-key-hex>" --to "<recipient-id>" --amount 10 --nonce 1 --signature "<signature-hex>" --broadcast --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-1/cert.pem --tls-key /provisioning/tls/node-1/key.pem
+docker compose exec node1 creamchain-cli --data-dir /data submit-tx --id tx1 --from "<sender-public-key-hex>" --to "<recipient-id>" --amount 10 --nonce 1 --signature "<signature-hex>" --broadcast --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-1/cert.pem --tls-key /data/tls.key
 ```
 
 Propose block on node1 and broadcast:
 ```powershell
-docker compose exec node1 creamchain-cli --data-dir /data propose-block --timestamp 1700000100 --block-nonce 0 --broadcast --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-1/cert.pem --tls-key /provisioning/tls/node-1/key.pem
+$timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+docker compose exec node1 creamchain-cli --data-dir /data propose-block --timestamp $timestamp --block-nonce 0 --broadcast --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-1/cert.pem --tls-key /data/tls.key
 ```
 
 Sync node2/node3 manually (if needed):
 ```powershell
-docker compose exec node2 creamchain-cli --data-dir /data sync --peer node1:7001 --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-2/cert.pem --tls-key /provisioning/tls/node-2/key.pem
-docker compose exec node3 creamchain-cli --data-dir /data sync --peer node1:7001 --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-3/cert.pem --tls-key /provisioning/tls/node-3/key.pem
+docker compose exec node2 creamchain-cli --data-dir /data sync --peer node1:7001 --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-2/cert.pem --tls-key /data/tls.key
+docker compose exec node3 creamchain-cli --data-dir /data sync --peer node1:7001 --tls-ca /provisioning/tls/ca.pem --tls-cert /provisioning/tls/node-3/cert.pem --tls-key /data/tls.key
 ```
 
 ## Stop / reset
