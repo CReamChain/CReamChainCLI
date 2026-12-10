@@ -64,6 +64,7 @@ impl NodeCertificate {
 pub struct RevocationRecord {
     pub serial: String,
     pub revoked_at: u64,
+    pub effective_at_height: u64,
     pub reason: String,
 }
 
@@ -83,8 +84,14 @@ impl RevocationList {
         self.records.insert(record.serial.clone(), record);
     }
 
-    pub fn is_revoked(&self, serial: &str) -> bool {
-        self.records.contains_key(serial)
+    pub fn is_revoked_at_height(&self, serial: &str, height: u64) -> bool {
+        self.records
+            .get(serial)
+            .is_some_and(|record| height >= record.effective_at_height)
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &RevocationRecord> {
+        self.records.values()
     }
 
     pub fn payload_bytes(&self, network_id: &str, chain_id: &str) -> Vec<u8> {
@@ -97,6 +104,7 @@ impl RevocationList {
             fields.extend([
                 record.serial.as_bytes().to_vec(),
                 record.revoked_at.to_be_bytes().to_vec(),
+                record.effective_at_height.to_be_bytes().to_vec(),
                 record.reason.as_bytes().to_vec(),
             ]);
         }
@@ -189,6 +197,12 @@ impl std::fmt::Display for AuthorizationError {
 
 impl std::error::Error for AuthorizationError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockAuthorizationContext {
+    pub now: u64,
+    pub height: u64,
+}
+
 /// Checks whether a node may propose/sign blocks.
 pub fn can_sign_blocks(
     identity: &NodeIdentity,
@@ -197,7 +211,7 @@ pub fn can_sign_blocks(
     network_id: &str,
     chain_id: &str,
     revocations: &RevocationList,
-    now: u64,
+    context: BlockAuthorizationContext,
 ) -> Result<(), AuthorizationError> {
     if identity.role != NodeRole::AuthorizedValidator {
         return Err(AuthorizationError::RoleNotAllowed);
@@ -248,13 +262,13 @@ pub fn can_sign_blocks(
     )
     .map_err(|e| AuthorizationError::InvalidCertificateSignature(e.to_string()))?;
 
-    if now < cert.not_before {
+    if context.now < cert.not_before {
         return Err(AuthorizationError::CertificateNotYetValid);
     }
-    if now > cert.not_after {
+    if context.now > cert.not_after {
         return Err(AuthorizationError::CertificateExpired);
     }
-    if revocations.is_revoked(&cert.serial) {
+    if revocations.is_revoked_at_height(&cert.serial, context.height) {
         return Err(AuthorizationError::CertificateRevoked {
             serial: cert.serial.clone(),
         });
@@ -320,6 +334,7 @@ mod tests {
         list.revoke(RevocationRecord {
             serial: "serial-1".into(),
             revoked_at: 120,
+            effective_at_height: 5,
             reason: "compromised".into(),
         });
         list.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
@@ -330,8 +345,18 @@ mod tests {
         list.revoke(RevocationRecord {
             serial: "serial-2".into(),
             revoked_at: 121,
+            effective_at_height: 6,
             reason: "tampered".into(),
         });
+        assert!(
+            list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+                .is_err()
+        );
+        list.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
+        list.records
+            .get_mut("serial-1")
+            .unwrap()
+            .effective_at_height += 1;
         assert!(
             list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
                 .is_err()
@@ -351,7 +376,10 @@ mod tests {
                 "creamchain-local",
                 "creamchain-main",
                 &revocations,
-                150,
+                BlockAuthorizationContext {
+                    now: 150,
+                    height: 1,
+                },
             )
             .is_ok()
         );
@@ -370,10 +398,57 @@ mod tests {
             "creamchain-local",
             "creamchain-main",
             &revocations,
-            150,
+            BlockAuthorizationContext {
+                now: 150,
+                height: 1,
+            },
         )
         .unwrap_err();
         assert!(matches!(err, AuthorizationError::RoleNotAllowed));
+    }
+
+    #[test]
+    fn certificate_is_valid_before_effective_height_and_revoked_at_it() {
+        let (ca_id, ca_pub, ca) = setup();
+        let identity = validator_identity(&ca, &ca_id);
+        let mut revocations = RevocationList::new();
+        revocations.revoke(RevocationRecord {
+            serial: "serial-1".into(),
+            revoked_at: 120,
+            effective_at_height: 5,
+            reason: "compromised".into(),
+        });
+
+        assert!(
+            can_sign_blocks(
+                &identity,
+                &ca_id,
+                &ca_pub,
+                "creamchain-local",
+                "creamchain-main",
+                &revocations,
+                BlockAuthorizationContext {
+                    now: 150,
+                    height: 4,
+                },
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            can_sign_blocks(
+                &identity,
+                &ca_id,
+                &ca_pub,
+                "creamchain-local",
+                "creamchain-main",
+                &revocations,
+                BlockAuthorizationContext {
+                    now: 150,
+                    height: 5,
+                },
+            ),
+            Err(AuthorizationError::CertificateRevoked { .. })
+        ));
     }
 
     #[test]
@@ -384,6 +459,7 @@ mod tests {
         revocations.revoke(RevocationRecord {
             serial: "serial-1".into(),
             revoked_at: 120,
+            effective_at_height: 1,
             reason: "compromised".into(),
         });
         let err = can_sign_blocks(
@@ -393,7 +469,10 @@ mod tests {
             "creamchain-local",
             "creamchain-main",
             &revocations,
-            150,
+            BlockAuthorizationContext {
+                now: 150,
+                height: 1,
+            },
         )
         .unwrap_err();
         assert!(matches!(err, AuthorizationError::CertificateRevoked { .. }));
@@ -411,7 +490,10 @@ mod tests {
             "creamchain-local",
             "creamchain-main",
             &revocations,
-            201,
+            BlockAuthorizationContext {
+                now: 201,
+                height: 1,
+            },
         )
         .unwrap_err();
         assert!(matches!(err, AuthorizationError::CertificateExpired));
@@ -431,7 +513,10 @@ mod tests {
             "creamchain-local",
             "creamchain-main",
             &RevocationList::new(),
-            150,
+            BlockAuthorizationContext {
+                now: 150,
+                height: 1,
+            },
         )
         .unwrap_err();
         assert!(matches!(err, AuthorizationError::UntrustedIssuer { .. }));
@@ -451,7 +536,10 @@ mod tests {
             "creamchain-local",
             "creamchain-main",
             &RevocationList::new(),
-            150,
+            BlockAuthorizationContext {
+                now: 150,
+                height: 1,
+            },
         )
         .unwrap_err();
         assert!(matches!(

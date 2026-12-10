@@ -8,8 +8,8 @@ pub mod network;
 pub mod storage;
 
 pub use auth::{
-    AuthorizationError, NodeCertificate, NodeIdentity, NodeRole, RevocationList, RevocationRecord,
-    can_sign_blocks,
+    AuthorizationError, BlockAuthorizationContext, NodeCertificate, NodeIdentity, NodeRole,
+    RevocationList, RevocationRecord, can_sign_blocks,
 };
 pub use chain::{Blockchain, make_genesis_block};
 pub use crypto::{CryptoError, sha256_hex_str};

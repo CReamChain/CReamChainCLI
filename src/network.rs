@@ -445,7 +445,10 @@ fn push_block_internal(
         &state.manifest.network_id,
         &state.manifest.chain_id,
         &state.revocations,
-        current_unix_time()?,
+        crate::auth::BlockAuthorizationContext {
+            now: current_unix_time()?,
+            height: block.header.index,
+        },
     )
     .map_err(|e| CommandError::InvalidInput(format!("proposer not authorized: {e}")))?;
 

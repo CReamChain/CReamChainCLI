@@ -1,4 +1,4 @@
-use crate::auth::{NodeIdentity, RevocationList, can_sign_blocks};
+use crate::auth::{BlockAuthorizationContext, NodeIdentity, RevocationList, can_sign_blocks};
 use crate::crypto::verify_payload_hex;
 use crate::manifest::{GENESIS_NODE_ID, GENESIS_PUBLIC_KEY, GENESIS_SIGNATURE};
 use crate::model::{Block, BlockHeader, ChainError, Transaction};
@@ -186,7 +186,10 @@ impl Blockchain {
                 &self.network_id,
                 &self.chain_id,
                 revocations,
-                now,
+                BlockAuthorizationContext {
+                    now,
+                    height: block.header.index,
+                },
             )
             .map_err(|e| ChainError::UnauthorizedProposer {
                 node_id: proposer.node_id,
@@ -227,7 +230,10 @@ impl Blockchain {
             &self.network_id,
             &self.chain_id,
             revocations,
-            now,
+            BlockAuthorizationContext {
+                now,
+                height: block.header.index,
+            },
         )
         .map_err(|e| ChainError::UnauthorizedProposer {
             node_id: proposer.node_id.clone(),
@@ -307,7 +313,7 @@ pub fn make_genesis_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{NodeCertificate, NodeRole, RevocationList, RevocationRecord};
+    use crate::auth::{NodeCertificate, NodeIdentity, NodeRole, RevocationList, RevocationRecord};
     use crate::crypto::{generate_signing_key, sign_payload_hex, verifying_key_to_hex};
 
     fn setup_ca() -> (String, String, ed25519_dalek::SigningKey) {
@@ -467,6 +473,58 @@ mod tests {
     }
 
     #[test]
+    fn effective_revocation_height_preserves_prior_blocks() {
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
+        let mut revocations = RevocationList::new();
+        revocations.revoke(RevocationRecord {
+            serial: "s1".into(),
+            revoked_at: 120,
+            effective_at_height: 2,
+            reason: "key compromise".into(),
+        });
+
+        let header = chain.build_next_block_header(
+            110,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        chain.append_block(block, &node, &revocations, 150).unwrap();
+        chain.validate_authorized(&revocations, 150).unwrap();
+
+        let header = chain.build_next_block_header(
+            120,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        let error = chain
+            .append_block(block, &node, &revocations, 150)
+            .unwrap_err();
+        assert!(matches!(error, ChainError::UnauthorizedProposer { .. }));
+        assert_eq!(chain.height(), 1);
+    }
+
+    #[test]
     fn revoked_node_cannot_append_block() {
         let (ca_id, _ca_pub, ca) = setup_ca();
         let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
@@ -474,6 +532,7 @@ mod tests {
         revocations.revoke(RevocationRecord {
             serial: "s1".into(),
             revoked_at: 120,
+            effective_at_height: 1,
             reason: "key compromise".into(),
         });
         let header = chain.build_next_block_header(

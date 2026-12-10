@@ -426,7 +426,10 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
             &manifest.network_id,
             &manifest.chain_id,
             &revocations,
-            current_unix_time()?,
+            crate::auth::BlockAuthorizationContext {
+                now: current_unix_time()?,
+                height: 1,
+            },
         )
         .map_err(|e| StorageError::InvalidState(e.to_string()))?;
     }
