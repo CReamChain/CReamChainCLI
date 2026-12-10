@@ -192,7 +192,8 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
     tx.verify_signature().map_err(|error| {
         CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
     })?;
-    let mut state = storage::load_state(data_dir)?;
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
     if state.mempool.iter().any(|existing| existing.id == tx.id) {
         return Err(CommandError::InvalidInput(format!(
             "transaction '{}' already exists in mempool",
@@ -200,7 +201,8 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
         )));
     }
     state.mempool.push(tx.clone());
-    storage::save_state(data_dir, &state)?;
+    storage::save_state_unlocked(data_dir, &state)?;
+    drop(_lock);
     let mut msg = format!(
         "Transaction '{}' added to mempool (size: {})",
         args.id,
@@ -220,7 +222,8 @@ pub fn cmd_propose_block(
     allow_empty: bool,
     broadcast: bool,
 ) -> Result<String, CommandError> {
-    let mut state = storage::load_state(data_dir)?;
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
     if state.mempool.is_empty() && !allow_empty {
         return Err(CommandError::InvalidInput(
             "mempool is empty (use --allow-empty to propose an empty block)".to_string(),
@@ -258,7 +261,8 @@ pub fn cmd_propose_block(
     let tip_hash = chain.tip().hash.clone();
     state.replace_chain(chain);
     state.mempool.clear();
-    storage::save_state(data_dir, &state)?;
+    storage::save_state_unlocked(data_dir, &state)?;
+    drop(_lock);
 
     let mut msg = format!(
         "Block proposed by '{}'. Height: {}. Tx included: {}. Tip hash: {}",

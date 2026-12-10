@@ -11,12 +11,17 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const STATE_FILE_NAME: &str = "state.json";
 pub const CA_KEY_FILE_NAME: &str = "ca.key";
 pub const NODE_KEY_FILE_NAME: &str = "node.key";
 pub const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
+const STATE_LOCK_FILE_NAME: &str = "state.lock";
+const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeState {
@@ -63,6 +68,7 @@ pub enum StorageError {
     Crypto(CryptoError),
     AlreadyInitialized(PathBuf),
     NotInitialized(PathBuf),
+    StateLockTimeout(PathBuf),
     MissingKey(PathBuf),
     InvalidState(String),
 }
@@ -78,6 +84,9 @@ impl std::fmt::Display for StorageError {
                 write!(f, "node state already initialized: {}", p.display())
             }
             Self::NotInitialized(p) => write!(f, "node state not initialized: {}", p.display()),
+            Self::StateLockTimeout(p) => {
+                write!(f, "timed out waiting for state lock: {}", p.display())
+            }
             Self::MissingKey(p) => write!(f, "missing key file: {}", p.display()),
             Self::InvalidState(e) => write!(f, "invalid state: {e}"),
         }
@@ -110,6 +119,42 @@ impl From<CryptoError> for StorageError {
 pub fn state_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STATE_FILE_NAME)
 }
+
+fn state_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(STATE_LOCK_FILE_NAME)
+}
+
+pub(crate) struct StateLock {
+    _file: fs::File,
+}
+
+impl StateLock {
+    pub(crate) fn acquire(data_dir: &Path) -> Result<Self, StorageError> {
+        fs::create_dir_all(data_dir)?;
+        let path = state_lock_path(data_dir);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= STATE_LOCK_TIMEOUT {
+                        return Err(StorageError::StateLockTimeout(path));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(StorageError::Io(error)),
+            }
+        }
+    }
+}
 pub fn ca_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CA_KEY_FILE_NAME)
 }
@@ -125,6 +170,11 @@ fn current_unix_time() -> Result<u64, StorageError> {
 }
 
 pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
+    let _lock = StateLock::acquire(data_dir)?;
+    load_state_unlocked(data_dir)
+}
+
+pub(crate) fn load_state_unlocked(data_dir: &Path) -> Result<NodeState, StorageError> {
     let path = state_path(data_dir);
     if !path.exists() {
         return Err(StorageError::NotInitialized(path));
@@ -168,12 +218,29 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
 }
 
 pub fn save_state(data_dir: &Path, state: &NodeState) -> Result<(), StorageError> {
+    let _lock = StateLock::acquire(data_dir)?;
+    save_state_unlocked(data_dir, state)
+}
+
+pub(crate) fn save_state_unlocked(data_dir: &Path, state: &NodeState) -> Result<(), StorageError> {
     fs::create_dir_all(data_dir)?;
-    let raw = serde_json::to_string_pretty(state)?;
+    let raw = serde_json::to_vec_pretty(state)?;
     let path = state_path(data_dir);
-    let temp_path = path.with_extension("json.tmp");
-    fs::write(&temp_path, raw)?;
-    fs::rename(temp_path, path)?;
+    let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = data_dir.join(format!("state.{}.{}.tmp", std::process::id(), id));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options.open(&temp_path)?;
+    let result = (|| {
+        file.write_all(&raw)?;
+        file.sync_all()?;
+        fs::rename(&temp_path, &path)?;
+        Ok::<(), std::io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result?;
     Ok(())
 }
 
@@ -251,6 +318,7 @@ pub struct InitConfig {
 }
 
 pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, StorageError> {
+    let _lock = StateLock::acquire(data_dir)?;
     let path = state_path(data_dir);
     if path.exists() {
         return Err(StorageError::AlreadyInitialized(path));
@@ -441,7 +509,7 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
         mempool: Vec::new(),
         peers: Vec::new(),
     };
-    save_state(data_dir, &state)?;
+    save_state_unlocked(data_dir, &state)?;
     Ok(state)
 }
 

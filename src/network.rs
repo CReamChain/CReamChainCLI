@@ -360,7 +360,8 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
     tx.verify_signature().map_err(|error| {
         CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
     })?;
-    let mut state = storage::load_state(data_dir)?;
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
     validate_network_limits(&state)?;
     if state.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
         return Err(CommandError::InvalidInput(
@@ -381,7 +382,8 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
     }
     let id = tx.id.clone();
     state.mempool.push(tx);
-    storage::save_state(data_dir, &state)?;
+    storage::save_state_unlocked(data_dir, &state)?;
+    drop(_lock);
     Ok(format!(
         "Transaction '{}' accepted (mempool: {})",
         id,
@@ -395,7 +397,8 @@ fn push_block_internal(
     proposer_role: NodeRole,
     proposer_cert: NodeCertificate,
 ) -> Result<String, CommandError> {
-    let mut state = storage::load_state(data_dir)?;
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
     validate_network_limits(&state)?;
     let mut chain = state.blockchain()?;
     let height = block.header.index;
@@ -460,7 +463,8 @@ fn push_block_internal(
     let ids: std::collections::BTreeSet<String> =
         block.transactions.iter().map(|t| t.id.clone()).collect();
     state.mempool.retain(|t| !ids.contains(&t.id));
-    storage::save_state(data_dir, &state)?;
+    storage::save_state_unlocked(data_dir, &state)?;
+    drop(_lock);
     Ok(format!(
         "Block {} accepted. New height: {}",
         height,
@@ -469,11 +473,13 @@ fn push_block_internal(
 }
 
 pub fn cmd_peer_add(data_dir: &Path, addr: String) -> Result<String, CommandError> {
-    let mut state = storage::load_state(data_dir)?;
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
     if !state.peers.iter().any(|p| p == &addr) {
         state.peers.push(addr.clone());
-        storage::save_state(data_dir, &state)?;
+        storage::save_state_unlocked(data_dir, &state)?;
     }
+    drop(_lock);
     Ok(format!("Peer added: {addr}"))
 }
 
@@ -503,7 +509,8 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
             "unexpected response from {peer}"
         )));
     };
-    let mut state = storage::load_state(data_dir)?;
+    let _lock = storage::StateLock::acquire(data_dir)?;
+    let mut state = storage::load_state_unlocked(data_dir)?;
     if state.manifest != manifest {
         return Err(CommandError::InvalidInput(
             "peer network manifest mismatch".into(),
@@ -555,7 +562,8 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
         .flat_map(|b| b.transactions.iter().map(|t| t.id.clone()))
         .collect();
     state.mempool.retain(|t| !included.contains(&t.id));
-    storage::save_state(data_dir, &state)?;
+    storage::save_state_unlocked(data_dir, &state)?;
+    drop(_lock);
     Ok(format!("Synced from {peer}. New height: {new_height}"))
 }
 
@@ -786,6 +794,84 @@ mod tests {
         let state = storage::load_state(&dir).unwrap();
         assert_eq!(state.mempool.len(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_submissions_preserve_all_transactions() {
+        let dir = temp_dir("concurrent_submissions");
+        init_validator(&dir, "node-a", "serial-a");
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut workers = Vec::new();
+        for index in 0..16 {
+            let dir = dir.clone();
+            let signer = signer.clone();
+            workers.push(thread::spawn(move || {
+                let mut tx = Transaction::new(
+                    format!("tx-{index}"),
+                    "",
+                    format!("recipient-{index}"),
+                    10,
+                    index,
+                    "",
+                );
+                tx.sign(&signer);
+                submit_tx_internal(&dir, tx).unwrap();
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let state = storage::load_state(&dir).unwrap();
+        assert_eq!(state.mempool.len(), 16);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_block_and_transaction_updates_are_preserved() {
+        let dir_a = temp_dir("parallel_block_source");
+        let dir_b = temp_dir("parallel_block_target");
+        seed_shared_ca(&dir_a, &dir_b);
+        init_validator(&dir_a, "node-a", "serial-a");
+        init_validator(&dir_b, "node-b", "serial-b");
+        commands::cmd_propose_block(&dir_a, 150, 0, true, false).unwrap();
+        let source = storage::load_state(&dir_a).unwrap();
+        let block = source.chain.last().unwrap().clone();
+        let certificate = source.node.certificate.unwrap();
+        let signer = generate_signing_key().unwrap();
+        let mut transaction = Transaction::new("parallel-tx", "", "recipient", 5, 1, "");
+        transaction.sign(&signer);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+
+        let submit_dir = dir_b.clone();
+        let submit_barrier = Arc::clone(&barrier);
+        let submit = thread::spawn(move || {
+            submit_barrier.wait();
+            submit_tx_internal(&submit_dir, transaction).unwrap();
+        });
+
+        let block_dir = dir_b.clone();
+        let block_barrier = Arc::clone(&barrier);
+        let accept = thread::spawn(move || {
+            block_barrier.wait();
+            push_block_internal(
+                &block_dir,
+                block,
+                NodeRole::AuthorizedValidator,
+                certificate,
+            )
+            .unwrap();
+        });
+
+        barrier.wait();
+        submit.join().unwrap();
+        accept.join().unwrap();
+
+        let target = storage::load_state(&dir_b).unwrap();
+        assert_eq!(target.chain.len(), 2);
+        assert_eq!(target.mempool.len(), 1);
+        assert_eq!(target.mempool[0].id, "parallel-tx");
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
     }
 
     #[test]
