@@ -4,6 +4,7 @@ use crate::crypto::{
     CryptoError, generate_signing_key, sign_payload_hex, signing_key_from_hex, signing_key_to_hex,
     verifying_key_to_hex,
 };
+use crate::manifest::MANIFEST_VERSION;
 use crate::manifest::NetworkManifest;
 use crate::model::{Block, Transaction};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ impl NodeState {
         Blockchain::from_blocks(
             self.manifest.trusted_ca_id.clone(),
             self.manifest.trusted_ca_public_key.clone(),
+            self.manifest.network_id.clone(),
+            self.manifest.chain_id.clone(),
             self.chain.clone(),
         )
     }
@@ -206,7 +209,13 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
     let certificate = match config.role {
         NodeRole::AuthorizedValidator => {
             let mut cert = NodeCertificate {
+                version: MANIFEST_VERSION,
+                network_id: config.network_id.clone(),
+                chain_id: config.chain_id.clone(),
                 node_id: config.node_id.clone(),
+                role: config.role,
+                usage: "block-signing".into(),
+                algorithm: "ed25519".into(),
                 issuer_ca_id: config.trusted_ca_id.clone(),
                 serial: config.cert_serial.clone(),
                 not_before: config.cert_not_before,
@@ -236,6 +245,8 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
     let chain = Blockchain::new(
         manifest.trusted_ca_id.clone(),
         manifest.trusted_ca_public_key.clone(),
+        manifest.network_id.clone(),
+        manifest.chain_id.clone(),
         genesis,
     )?;
     let state = NodeState {

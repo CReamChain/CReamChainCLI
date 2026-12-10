@@ -1,4 +1,5 @@
 use crate::crypto::verify_payload_hex;
+use crate::manifest::MANIFEST_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -10,10 +11,16 @@ pub enum NodeRole {
     Observer,
 }
 
-/// Certificate issued by an internal CA for a node identity (MVP format).
+/// Certificate issued by an internal CA for a node identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCertificate {
+    pub version: u32,
+    pub network_id: String,
+    pub chain_id: String,
     pub node_id: String,
+    pub role: NodeRole,
+    pub usage: String,
+    pub algorithm: String,
     pub issuer_ca_id: String,
     pub serial: String,
     pub not_before: u64,
@@ -26,8 +33,14 @@ pub struct NodeCertificate {
 impl NodeCertificate {
     pub fn payload_bytes(&self) -> Vec<u8> {
         format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+            self.version,
+            self.network_id,
+            self.chain_id,
             self.node_id,
+            self.role,
+            self.usage,
+            self.algorithm,
             self.issuer_ca_id,
             self.serial,
             self.not_before,
@@ -87,6 +100,11 @@ pub enum AuthorizationError {
     CertificateExpired,
     CertificateRevoked { serial: String },
     InvalidCertificateSignature(String),
+    CertificateVersionMismatch { expected: u32, actual: u32 },
+    CertificateNetworkMismatch,
+    CertificateRoleMismatch,
+    InvalidCertificateUsage,
+    UnsupportedCertificateAlgorithm(String),
 }
 
 impl std::fmt::Display for AuthorizationError {
@@ -105,6 +123,20 @@ impl std::fmt::Display for AuthorizationError {
                 write!(f, "certificate is revoked (serial: {serial})")
             }
             Self::InvalidCertificateSignature(e) => write!(f, "invalid CA signature: {e}"),
+            Self::CertificateVersionMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "certificate version mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::CertificateNetworkMismatch => write!(f, "certificate network identity mismatch"),
+            Self::CertificateRoleMismatch => write!(f, "certificate role does not match node role"),
+            Self::InvalidCertificateUsage => {
+                write!(f, "certificate usage does not authorize block signing")
+            }
+            Self::UnsupportedCertificateAlgorithm(algorithm) => {
+                write!(f, "unsupported certificate algorithm: {algorithm}")
+            }
         }
     }
 }
@@ -116,6 +148,8 @@ pub fn can_sign_blocks(
     identity: &NodeIdentity,
     trusted_ca_id: &str,
     trusted_ca_public_key: &str,
+    network_id: &str,
+    chain_id: &str,
     revocations: &RevocationList,
     now: u64,
 ) -> Result<(), AuthorizationError> {
@@ -127,6 +161,26 @@ pub fn can_sign_blocks(
         .certificate
         .as_ref()
         .ok_or(AuthorizationError::MissingCertificate)?;
+    if cert.version != MANIFEST_VERSION {
+        return Err(AuthorizationError::CertificateVersionMismatch {
+            expected: MANIFEST_VERSION,
+            actual: cert.version,
+        });
+    }
+    if cert.network_id != network_id || cert.chain_id != chain_id {
+        return Err(AuthorizationError::CertificateNetworkMismatch);
+    }
+    if cert.role != identity.role {
+        return Err(AuthorizationError::CertificateRoleMismatch);
+    }
+    if cert.usage != "block-signing" {
+        return Err(AuthorizationError::InvalidCertificateUsage);
+    }
+    if cert.algorithm != "ed25519" {
+        return Err(AuthorizationError::UnsupportedCertificateAlgorithm(
+            cert.algorithm.clone(),
+        ));
+    }
     let node_pub = identity
         .public_key
         .as_ref()
@@ -183,7 +237,13 @@ mod tests {
         exp: u64,
     ) -> NodeCertificate {
         let mut cert = NodeCertificate {
+            version: MANIFEST_VERSION,
+            network_id: crate::manifest::DEFAULT_NETWORK_ID.to_string(),
+            chain_id: crate::manifest::DEFAULT_CHAIN_ID.to_string(),
             node_id: node_id.to_string(),
+            role: NodeRole::AuthorizedValidator,
+            usage: "block-signing".to_string(),
+            algorithm: "ed25519".to_string(),
             issuer_ca_id: ca_id.to_string(),
             serial: serial.to_string(),
             not_before: nbf,
@@ -212,7 +272,18 @@ mod tests {
         let (ca_id, ca_pub, ca) = setup();
         let identity = validator_identity(&ca, &ca_id);
         let revocations = RevocationList::new();
-        assert!(can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 150).is_ok());
+        assert!(
+            can_sign_blocks(
+                &identity,
+                &ca_id,
+                &ca_pub,
+                "creamchain-local",
+                "creamchain-main",
+                &revocations,
+                150,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -221,7 +292,16 @@ mod tests {
         let mut identity = validator_identity(&ca, &ca_id);
         identity.role = NodeRole::Observer;
         let revocations = RevocationList::new();
-        let err = can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 150).unwrap_err();
+        let err = can_sign_blocks(
+            &identity,
+            &ca_id,
+            &ca_pub,
+            "creamchain-local",
+            "creamchain-main",
+            &revocations,
+            150,
+        )
+        .unwrap_err();
         assert!(matches!(err, AuthorizationError::RoleNotAllowed));
     }
 
@@ -235,7 +315,16 @@ mod tests {
             revoked_at: 120,
             reason: "compromised".into(),
         });
-        let err = can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 150).unwrap_err();
+        let err = can_sign_blocks(
+            &identity,
+            &ca_id,
+            &ca_pub,
+            "creamchain-local",
+            "creamchain-main",
+            &revocations,
+            150,
+        )
+        .unwrap_err();
         assert!(matches!(err, AuthorizationError::CertificateRevoked { .. }));
     }
 
@@ -244,7 +333,16 @@ mod tests {
         let (ca_id, ca_pub, ca) = setup();
         let identity = validator_identity(&ca, &ca_id);
         let revocations = RevocationList::new();
-        let err = can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 201).unwrap_err();
+        let err = can_sign_blocks(
+            &identity,
+            &ca_id,
+            &ca_pub,
+            "creamchain-local",
+            "creamchain-main",
+            &revocations,
+            201,
+        )
+        .unwrap_err();
         assert!(matches!(err, AuthorizationError::CertificateExpired));
     }
 
@@ -255,8 +353,16 @@ mod tests {
         if let Some(cert) = identity.certificate.as_mut() {
             cert.issuer_ca_id = "other-ca".into();
         }
-        let err =
-            can_sign_blocks(&identity, &ca_id, &ca_pub, &RevocationList::new(), 150).unwrap_err();
+        let err = can_sign_blocks(
+            &identity,
+            &ca_id,
+            &ca_pub,
+            "creamchain-local",
+            "creamchain-main",
+            &RevocationList::new(),
+            150,
+        )
+        .unwrap_err();
         assert!(matches!(err, AuthorizationError::UntrustedIssuer { .. }));
     }
 
@@ -267,8 +373,16 @@ mod tests {
         if let Some(cert) = identity.certificate.as_mut() {
             cert.ca_signature = "00".repeat(64);
         }
-        let err =
-            can_sign_blocks(&identity, &ca_id, &ca_pub, &RevocationList::new(), 150).unwrap_err();
+        let err = can_sign_blocks(
+            &identity,
+            &ca_id,
+            &ca_pub,
+            "creamchain-local",
+            "creamchain-main",
+            &RevocationList::new(),
+            150,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             AuthorizationError::InvalidCertificateSignature(_)

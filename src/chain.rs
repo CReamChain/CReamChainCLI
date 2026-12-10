@@ -7,6 +7,8 @@ use crate::model::{Block, BlockHeader, ChainError, Transaction};
 pub struct Blockchain {
     trusted_ca_id: String,
     trusted_ca_public_key: String,
+    network_id: String,
+    chain_id: String,
     blocks: Vec<Block>,
 }
 
@@ -14,11 +16,15 @@ impl Blockchain {
     pub fn new(
         trusted_ca_id: impl Into<String>,
         trusted_ca_public_key: impl Into<String>,
+        network_id: impl Into<String>,
+        chain_id: impl Into<String>,
         genesis: Block,
     ) -> Result<Self, ChainError> {
         let chain = Self {
             trusted_ca_id: trusted_ca_id.into(),
             trusted_ca_public_key: trusted_ca_public_key.into(),
+            network_id: network_id.into(),
+            chain_id: chain_id.into(),
             blocks: vec![genesis],
         };
         chain.validate_basic()?;
@@ -28,11 +34,15 @@ impl Blockchain {
     pub fn from_blocks(
         trusted_ca_id: impl Into<String>,
         trusted_ca_public_key: impl Into<String>,
+        network_id: impl Into<String>,
+        chain_id: impl Into<String>,
         blocks: Vec<Block>,
     ) -> Result<Self, ChainError> {
         let chain = Self {
             trusted_ca_id: trusted_ca_id.into(),
             trusted_ca_public_key: trusted_ca_public_key.into(),
+            network_id: network_id.into(),
+            chain_id: chain_id.into(),
             blocks,
         };
         chain.validate_basic()?;
@@ -42,11 +52,19 @@ impl Blockchain {
     pub fn from_blocks_authorized(
         trusted_ca_id: impl Into<String>,
         trusted_ca_public_key: impl Into<String>,
+        network_id: impl Into<String>,
+        chain_id: impl Into<String>,
         blocks: Vec<Block>,
         revocations: &RevocationList,
         now: u64,
     ) -> Result<Self, ChainError> {
-        let chain = Self::from_blocks(trusted_ca_id, trusted_ca_public_key, blocks)?;
+        let chain = Self::from_blocks(
+            trusted_ca_id,
+            trusted_ca_public_key,
+            network_id,
+            chain_id,
+            blocks,
+        )?;
         chain.validate_authorized(revocations, now)?;
         Ok(chain)
     }
@@ -158,6 +176,8 @@ impl Blockchain {
                 &proposer,
                 &self.trusted_ca_id,
                 &self.trusted_ca_public_key,
+                &self.network_id,
+                &self.chain_id,
                 revocations,
                 now,
             )
@@ -197,6 +217,8 @@ impl Blockchain {
             proposer,
             &self.trusted_ca_id,
             &self.trusted_ca_public_key,
+            &self.network_id,
+            &self.chain_id,
             revocations,
             now,
         )
@@ -223,10 +245,16 @@ impl Blockchain {
                 reason: "block proposer public key does not match certificate".to_string(),
             });
         }
-
         let prev = self.tip();
         self.validate_block_link(prev, &block)?;
         self.validate_block_standalone(&block)?;
+        if block.proposer_role != proposer.role || block.proposer_certificate.as_ref() != Some(cert)
+        {
+            return Err(ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: "block proposer metadata does not match identity".to_string(),
+            });
+        }
         self.blocks.push(block);
         Ok(())
     }
@@ -290,7 +318,13 @@ mod tests {
         let node_sk = generate_signing_key().unwrap();
         let node_pub = verifying_key_to_hex(&node_sk.verifying_key());
         let mut cert = NodeCertificate {
+            version: crate::manifest::MANIFEST_VERSION,
+            network_id: crate::manifest::DEFAULT_NETWORK_ID.to_string(),
+            chain_id: crate::manifest::DEFAULT_CHAIN_ID.to_string(),
             node_id: node_id.to_string(),
+            role: NodeRole::AuthorizedValidator,
+            usage: "block-signing".to_string(),
+            algorithm: "ed25519".to_string(),
             issuer_ca_id: ca_id.to_string(),
             serial: serial.to_string(),
             not_before: 100,
@@ -342,7 +376,14 @@ mod tests {
             identity.public_key.clone().unwrap(),
             sig,
         );
-        let chain = Blockchain::new(ca_id, ca_pub.clone(), genesis).unwrap();
+        let chain = Blockchain::new(
+            ca_id,
+            ca_pub.clone(),
+            crate::manifest::DEFAULT_NETWORK_ID,
+            crate::manifest::DEFAULT_CHAIN_ID,
+            genesis,
+        )
+        .unwrap();
         (chain, identity, node_sk, ca_id.to_string(), ca_pub)
     }
 

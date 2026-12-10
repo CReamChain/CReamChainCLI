@@ -219,6 +219,14 @@ fn push_block_internal(
         )));
     }
 
+    if block.proposer_role != proposer_role
+        || block.proposer_certificate.as_ref() != Some(&proposer_cert)
+    {
+        return Err(CommandError::InvalidInput(
+            "request proposer metadata does not match block metadata".into(),
+        ));
+    }
+
     // Verify proposer cert + role against local trusted CA and revocations.
     let proposer = NodeIdentity {
         node_id: block.header.proposer_node_id.clone(),
@@ -230,6 +238,8 @@ fn push_block_internal(
         &proposer,
         &state.manifest.trusted_ca_id,
         &state.manifest.trusted_ca_public_key,
+        &state.manifest.network_id,
+        &state.manifest.chain_id,
         &state.revocations,
         current_unix_time()?,
     )
@@ -294,6 +304,8 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
     let remote = crate::chain::Blockchain::from_blocks_authorized(
         manifest.trusted_ca_id.clone(),
         manifest.trusted_ca_public_key.clone(),
+        manifest.network_id.clone(),
+        manifest.chain_id.clone(),
         blocks.clone(),
         &state.revocations,
         current_unix_time()?,
@@ -441,7 +453,13 @@ mod tests {
             block: Box::new(crate::manifest::NetworkManifest::new("ca", "pub").expected_genesis()),
             proposer_role: NodeRole::AuthorizedValidator,
             proposer_cert: NodeCertificate {
+                version: crate::manifest::MANIFEST_VERSION,
+                network_id: crate::manifest::DEFAULT_NETWORK_ID.into(),
+                chain_id: crate::manifest::DEFAULT_CHAIN_ID.into(),
                 node_id: "node-1".into(),
+                role: NodeRole::AuthorizedValidator,
+                usage: "block-signing".into(),
+                algorithm: "ed25519".into(),
                 issuer_ca_id: "ca".into(),
                 serial: "serial-1".into(),
                 not_before: 0,
