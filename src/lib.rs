@@ -3,6 +3,7 @@ pub mod chain;
 pub mod commands;
 pub mod crypto;
 pub mod model;
+pub mod network;
 pub mod storage;
 
 pub use auth::{

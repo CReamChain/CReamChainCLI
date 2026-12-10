@@ -1,0 +1,468 @@
+use crate::auth::{NodeCertificate, NodeIdentity, NodeRole, can_sign_blocks};
+use crate::commands::CommandError;
+use crate::model::{Block, Transaction};
+use crate::storage;
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetRequest {
+    Ping,
+    Status,
+    GetChain,
+    SubmitTx {
+        tx: Transaction,
+    },
+    PushBlock {
+        block: Box<Block>,
+        proposer_role: NodeRole,
+        proposer_cert: NodeCertificate,
+        now: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetResponse {
+    Pong,
+    Status {
+        node_id: String,
+        role: String,
+        height: u64,
+        tip_hash: String,
+        mempool: usize,
+        peers: usize,
+    },
+    Chain {
+        trusted_ca_id: String,
+        trusted_ca_public_key: String,
+        blocks: Vec<Block>,
+    },
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+pub fn send_request(addr: &str, req: &NetRequest) -> Result<NetResponse, CommandError> {
+    let mut stream = TcpStream::connect(addr)
+        .map_err(|e| CommandError::InvalidInput(format!("connect {addr}: {e}")))?;
+    let mut line =
+        serde_json::to_string(req).map_err(|e| CommandError::InvalidInput(e.to_string()))?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| CommandError::InvalidInput(format!("write {addr}: {e}")))?;
+    stream.flush().ok();
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| CommandError::InvalidInput(format!("read {addr}: {e}")))?;
+    let resp: NetResponse = serde_json::from_str(resp_line.trim())
+        .map_err(|e| CommandError::InvalidInput(format!("invalid response from {addr}: {e}")))?;
+    Ok(resp)
+}
+
+pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
+    let listener = TcpListener::bind(listen)
+        .map_err(|e| CommandError::InvalidInput(format!("bind {listen}: {e}")))?;
+    println!("CReamChain node listening on {listen}");
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                if let Err(e) = handle_client(data_dir, stream) {
+                    eprintln!("connection error: {e}");
+                }
+            }
+            Err(e) => eprintln!("accept error: {e}"),
+        }
+    }
+    Ok("server stopped".to_string())
+}
+
+fn handle_client(data_dir: &Path, mut stream: TcpStream) -> Result<(), CommandError> {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "?".into());
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| CommandError::InvalidInput(e.to_string()))?,
+    );
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| CommandError::InvalidInput(e.to_string()))?;
+    if n == 0 {
+        return Ok(());
+    }
+    let req: NetRequest = serde_json::from_str(line.trim())
+        .map_err(|e| CommandError::InvalidInput(format!("invalid request: {e}")))?;
+    let resp = handle_request(data_dir, req);
+    let mut out = serde_json::to_string(&resp)
+        .unwrap_or_else(|e| format!("{{\"type\":\"error\",\"message\":\"{}\"}}", e));
+    out.push('\n');
+    stream
+        .write_all(out.as_bytes())
+        .map_err(|e| CommandError::InvalidInput(format!("write {peer}: {e}")))?;
+    Ok(())
+}
+
+fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
+    match req {
+        NetRequest::Ping => NetResponse::Pong,
+        NetRequest::Status => match storage::load_state(data_dir).and_then(|s| {
+            let c = s.blockchain()?;
+            Ok((s, c))
+        }) {
+            Ok((s, c)) => NetResponse::Status {
+                node_id: s.node.node_id,
+                role: format!("{:?}", s.node.role),
+                height: c.height(),
+                tip_hash: c.tip().hash.clone(),
+                mempool: s.mempool.len(),
+                peers: s.peers.len(),
+            },
+            Err(e) => NetResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        NetRequest::GetChain => match storage::load_state(data_dir) {
+            Ok(s) => NetResponse::Chain {
+                trusted_ca_id: s.trusted_ca_id,
+                trusted_ca_public_key: s.trusted_ca_public_key,
+                blocks: s.chain,
+            },
+            Err(e) => NetResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        NetRequest::SubmitTx { tx } => match submit_tx_internal(data_dir, tx) {
+            Ok(msg) => NetResponse::Ok { message: msg },
+            Err(e) => NetResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        NetRequest::PushBlock {
+            block,
+            proposer_role,
+            proposer_cert,
+            now,
+        } => match push_block_internal(data_dir, *block, proposer_role, proposer_cert, now) {
+            Ok(msg) => NetResponse::Ok { message: msg },
+            Err(e) => NetResponse::Error {
+                message: e.to_string(),
+            },
+        },
+    }
+}
+
+fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, CommandError> {
+    if tx.id.trim().is_empty() || tx.from.trim().is_empty() || tx.to.trim().is_empty() {
+        return Err(CommandError::InvalidInput(
+            "id/from/to must not be empty".into(),
+        ));
+    }
+    let mut state = storage::load_state(data_dir)?;
+    if state.mempool.iter().any(|t| t.id == tx.id) {
+        return Ok(format!(
+            "Transaction '{}' already in mempool (idempotent)",
+            tx.id
+        ));
+    }
+    let id = tx.id.clone();
+    state.mempool.push(tx);
+    storage::save_state(data_dir, &state)?;
+    Ok(format!(
+        "Transaction '{}' accepted (mempool: {})",
+        id,
+        state.mempool.len()
+    ))
+}
+
+fn push_block_internal(
+    data_dir: &Path,
+    block: Block,
+    proposer_role: NodeRole,
+    proposer_cert: NodeCertificate,
+    now: u64,
+) -> Result<String, CommandError> {
+    let mut state = storage::load_state(data_dir)?;
+    let mut chain = state.blockchain()?;
+    let height = block.header.index;
+
+    if chain.tip().hash == block.hash {
+        return Ok(format!("Block {} already present (tip)", height));
+    }
+    if height <= chain.height() {
+        return Ok(format!(
+            "Block {} ignored (local height {})",
+            height,
+            chain.height()
+        ));
+    }
+    if block.header.index != chain.tip().header.index + 1 {
+        return Err(CommandError::InvalidInput(format!(
+            "can only accept next block (local height {}, got {})",
+            chain.height(),
+            block.header.index
+        )));
+    }
+
+    // Verify proposer cert + role against local trusted CA and revocations.
+    let proposer = NodeIdentity {
+        node_id: block.header.proposer_node_id.clone(),
+        role: proposer_role,
+        public_key: Some(proposer_cert.node_public_key.clone()),
+        certificate: Some(proposer_cert),
+    };
+    can_sign_blocks(
+        &proposer,
+        &state.trusted_ca_id,
+        &state.trusted_ca_public_key,
+        &state.revocations,
+        now,
+    )
+    .map_err(|e| CommandError::InvalidInput(format!("proposer not authorized: {e}")))?;
+
+    // Append performs structural checks + signature verification + proposer/cert consistency.
+    chain.append_block(block.clone(), &proposer, &state.revocations, now)?;
+    state.replace_chain(chain);
+
+    let ids: std::collections::BTreeSet<String> =
+        block.transactions.iter().map(|t| t.id.clone()).collect();
+    state.mempool.retain(|t| !ids.contains(&t.id));
+    storage::save_state(data_dir, &state)?;
+    Ok(format!(
+        "Block {} accepted. New height: {}",
+        height,
+        state.chain.len().saturating_sub(1)
+    ))
+}
+
+pub fn cmd_peer_add(data_dir: &Path, addr: String) -> Result<String, CommandError> {
+    let mut state = storage::load_state(data_dir)?;
+    if !state.peers.iter().any(|p| p == &addr) {
+        state.peers.push(addr.clone());
+        storage::save_state(data_dir, &state)?;
+    }
+    Ok(format!("Peer added: {addr}"))
+}
+
+pub fn cmd_peers_list(data_dir: &Path) -> Result<String, CommandError> {
+    let state = storage::load_state(data_dir)?;
+    if state.peers.is_empty() {
+        return Ok("No peers configured.".into());
+    }
+    Ok(state
+        .peers
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{}. {}", i + 1, p))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
+    let resp = send_request(peer, &NetRequest::GetChain)?;
+    let NetResponse::Chain {
+        trusted_ca_id,
+        trusted_ca_public_key,
+        blocks,
+    } = resp
+    else {
+        return Err(CommandError::InvalidInput(format!(
+            "unexpected response from {peer}"
+        )));
+    };
+    let mut state = storage::load_state(data_dir)?;
+    if state.trusted_ca_id != trusted_ca_id || state.trusted_ca_public_key != trusted_ca_public_key
+    {
+        return Err(CommandError::InvalidInput(
+            "peer chain trust config mismatch".into(),
+        ));
+    }
+    let remote = crate::chain::Blockchain::from_blocks(
+        trusted_ca_id,
+        trusted_ca_public_key,
+        blocks.clone(),
+    )?;
+    let local = state.blockchain()?;
+    if remote.height() <= local.height() {
+        return Ok(format!(
+            "Local chain is up to date (height {}).",
+            local.height()
+        ));
+    }
+    // MVP bootstrap rule: if local node is still at genesis-only height, allow replacing local
+    // genesis/chain with peer's chain when trust config matches. This enables multi-node setup
+    // where nodes share the same CA but were initialized separately.
+    if local.height() > 0
+        && remote.blocks().first().map(|b| &b.hash) != local.blocks().first().map(|b| &b.hash)
+    {
+        return Err(CommandError::InvalidInput(
+            "peer genesis hash mismatch".into(),
+        ));
+    }
+    let new_height = remote.height();
+    state.replace_chain(remote);
+    // clear mempool txs included remotely
+    let included: std::collections::BTreeSet<String> = state
+        .chain
+        .iter()
+        .flat_map(|b| b.transactions.iter().map(|t| t.id.clone()))
+        .collect();
+    state.mempool.retain(|t| !included.contains(&t.id));
+    storage::save_state(data_dir, &state)?;
+    Ok(format!("Synced from {peer}. New height: {new_height}"))
+}
+
+pub fn cmd_broadcast_tx(data_dir: &Path, tx: Transaction) -> Result<String, CommandError> {
+    let state = storage::load_state(data_dir)?;
+    let mut ok = 0usize;
+    let mut errs = Vec::new();
+    for peer in &state.peers {
+        match send_request(peer, &NetRequest::SubmitTx { tx: tx.clone() }) {
+            Ok(NetResponse::Ok { .. }) => ok += 1,
+            Ok(NetResponse::Error { message }) => errs.push(format!("{peer}: {message}")),
+            Ok(other) => errs.push(format!("{peer}: unexpected {other:?}")),
+            Err(e) => errs.push(format!("{peer}: {e}")),
+        }
+    }
+    Ok(format!(
+        "Broadcast tx '{}': ok={ok}, errors={}",
+        tx.id,
+        errs.len()
+    ))
+}
+
+pub fn cmd_broadcast_block(
+    data_dir: &Path,
+    block: Block,
+    now: u64,
+) -> Result<String, CommandError> {
+    let state = storage::load_state(data_dir)?;
+    let cert = state.node.certificate.clone().ok_or_else(|| {
+        CommandError::InvalidInput("local node has no certificate to broadcast block".into())
+    })?;
+    let mut ok = 0usize;
+    let mut errs = Vec::new();
+    for peer in &state.peers {
+        match send_request(
+            peer,
+            &NetRequest::PushBlock {
+                block: Box::new(block.clone()),
+                proposer_role: state.node.role,
+                proposer_cert: cert.clone(),
+                now,
+            },
+        ) {
+            Ok(NetResponse::Ok { .. }) => ok += 1,
+            Ok(NetResponse::Error { message }) => errs.push(format!("{peer}: {message}")),
+            Ok(other) => errs.push(format!("{peer}: unexpected {other:?}")),
+            Err(e) => errs.push(format!("{peer}: {e}")),
+        }
+    }
+    Ok(format!(
+        "Broadcast block {}: ok={ok}, errors={}",
+        block.header.index,
+        errs.len()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::NodeRole;
+    use crate::commands::{self, InitArgs, SubmitTxArgs};
+    use crate::crypto::{generate_signing_key, signing_key_to_hex};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("creamchain_net_{name}_{nanos}"))
+    }
+
+    fn seed_shared_ca(dir_a: &Path, dir_b: &Path) {
+        let ca = generate_signing_key().unwrap();
+        let hex = signing_key_to_hex(&ca);
+        fs::create_dir_all(dir_a).unwrap();
+        fs::create_dir_all(dir_b).unwrap();
+        fs::write(dir_a.join(crate::storage::CA_KEY_FILE_NAME), &hex).unwrap();
+        fs::write(dir_b.join(crate::storage::CA_KEY_FILE_NAME), &hex).unwrap();
+    }
+
+    fn init_validator(dir: &Path, node_id: &str, serial: &str) {
+        commands::cmd_init(
+            dir,
+            InitArgs {
+                trusted_ca_id: "local-ca".into(),
+                node_id: node_id.into(),
+                role: NodeRole::AuthorizedValidator,
+                cert_serial: serial.into(),
+                cert_not_before: 0,
+                cert_not_after: u64::MAX,
+                timestamp: 100,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn syncs_chain_from_peer() {
+        let dir_a = temp_dir("a");
+        let dir_b = temp_dir("b");
+        seed_shared_ca(&dir_a, &dir_b);
+        init_validator(&dir_a, "node-a", "s-a");
+        init_validator(&dir_b, "node-b", "s-b");
+
+        commands::cmd_submit_tx(
+            &dir_a,
+            SubmitTxArgs {
+                id: "tx1".into(),
+                from: "alice".into(),
+                to: "bob".into(),
+                amount: 10,
+                nonce: 1,
+                signature: "sig".into(),
+                broadcast: false,
+            },
+        )
+        .unwrap();
+        commands::cmd_propose_block(&dir_a, 150, 0, false, false).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let dir_a_clone = dir_a.clone();
+        thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = super::handle_client(&dir_a_clone, stream);
+            }
+        });
+
+        thread::sleep(Duration::from_millis(50));
+        let msg = commands::cmd_sync(&dir_b, &addr).unwrap();
+        assert!(msg.contains("New height: 1"));
+
+        let b = storage::load_state(&dir_b).unwrap();
+        let a = storage::load_state(&dir_a).unwrap();
+        assert_eq!(b.chain.len(), a.chain.len());
+        assert_eq!(b.chain.last().unwrap().hash, a.chain.last().unwrap().hash);
+
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+}
