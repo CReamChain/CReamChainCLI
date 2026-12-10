@@ -53,6 +53,9 @@ enum Commands {
         nonce: u64,
         #[arg(long, default_value = "")]
         signature: String,
+        /// Broadcast tx to configured peers after local accept
+        #[arg(long, default_value_t = false)]
+        broadcast: bool,
     },
     /// Propose a block from local mempool (authorized validators only)
     ProposeBlock {
@@ -62,9 +65,29 @@ enum Commands {
         block_nonce: u64,
         #[arg(long, default_value_t = false)]
         allow_empty: bool,
+        /// Broadcast proposed block to configured peers
+        #[arg(long, default_value_t = false)]
+        broadcast: bool,
     },
     /// Verify local chain integrity
     Verify,
+    /// Run a simple TCP JSON-lines node server
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7001")]
+        listen: String,
+    },
+    /// Add a peer address (host:port)
+    PeerAdd {
+        #[arg(long)]
+        addr: String,
+    },
+    /// List configured peers
+    Peers,
+    /// Pull chain from a peer and replace local chain if peer is ahead
+    Sync {
+        #[arg(long)]
+        peer: String,
+    },
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -113,13 +136,36 @@ fn main() {
             amount,
             nonce,
             signature,
-        } => commands::cmd_submit_tx(&cli.data_dir, id, from, to, amount, nonce, signature),
+            broadcast,
+        } => commands::cmd_submit_tx(
+            &cli.data_dir,
+            commands::SubmitTxArgs {
+                id,
+                from,
+                to,
+                amount,
+                nonce,
+                signature,
+                broadcast,
+            },
+        ),
         Commands::ProposeBlock {
             timestamp,
             block_nonce,
             allow_empty,
-        } => commands::cmd_propose_block(&cli.data_dir, timestamp, block_nonce, allow_empty),
+            broadcast,
+        } => commands::cmd_propose_block(
+            &cli.data_dir,
+            timestamp,
+            block_nonce,
+            allow_empty,
+            broadcast,
+        ),
         Commands::Verify => commands::cmd_verify(&cli.data_dir),
+        Commands::Serve { listen } => commands::cmd_serve(&cli.data_dir, &listen),
+        Commands::PeerAdd { addr } => commands::cmd_peer_add(&cli.data_dir, addr),
+        Commands::Peers => commands::cmd_peers(&cli.data_dir),
+        Commands::Sync { peer } => commands::cmd_sync(&cli.data_dir, &peer),
     };
 
     match result {

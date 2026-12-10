@@ -21,6 +21,8 @@ pub struct NodeState {
     pub revocations: RevocationList,
     pub chain: Vec<Block>,
     pub mempool: Vec<Transaction>,
+    #[serde(default)]
+    pub peers: Vec<String>,
 }
 
 impl NodeState {
@@ -160,14 +162,25 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
     fs::create_dir_all(data_dir)?;
 
     // Local CA keypair (MVP convenience for local bootstrap; do not commit key files).
-    let ca_signing = generate_signing_key()?;
+    // If ca.key is pre-seeded in data dir, reuse it (enables multi-node setups sharing one CA).
+    let ca_signing = if ca_key_path(data_dir).exists() {
+        load_ca_signing_key(data_dir)?
+    } else {
+        let k = generate_signing_key()?;
+        write_key_file(&ca_key_path(data_dir), &signing_key_to_hex(&k))?;
+        k
+    };
     let ca_public_key = verifying_key_to_hex(&ca_signing.verifying_key());
-    write_key_file(&ca_key_path(data_dir), &signing_key_to_hex(&ca_signing))?;
 
-    // Node keypair is always created so the node has a stable identity/public key.
-    let node_signing = generate_signing_key()?;
+    // Node keypair is always created (or reused if pre-seeded).
+    let node_signing = if node_key_path(data_dir).exists() {
+        load_node_signing_key(data_dir)?
+    } else {
+        let k = generate_signing_key()?;
+        write_key_file(&node_key_path(data_dir), &signing_key_to_hex(&k))?;
+        k
+    };
     let node_public_key = verifying_key_to_hex(&node_signing.verifying_key());
-    write_key_file(&node_key_path(data_dir), &signing_key_to_hex(&node_signing))?;
 
     let certificate = match config.role {
         NodeRole::AuthorizedValidator => {
@@ -221,6 +234,7 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
         revocations: RevocationList::new(),
         chain: chain.into_blocks(),
         mempool: Vec::new(),
+        peers: Vec::new(),
     };
     save_state(data_dir, &state)?;
     Ok(state)

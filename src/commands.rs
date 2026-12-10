@@ -20,6 +20,16 @@ pub struct InitArgs {
     pub timestamp: u64,
 }
 
+pub struct SubmitTxArgs {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub amount: u64,
+    pub nonce: u64,
+    pub signature: String,
+    pub broadcast: bool,
+}
+
 impl std::fmt::Display for CommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -70,7 +80,7 @@ pub fn cmd_status(data_dir: &Path) -> Result<String, CommandError> {
     let state = storage::load_state(data_dir)?;
     let chain = state.blockchain()?;
     Ok(format!(
-        "Node: {}\nRole: {:?}\nTrusted CA: {}\nTrusted CA pubkey: {}\nNode pubkey: {}\nHeight: {}\nBlocks: {}\nMempool: {}\nTip hash: {}",
+        "Node: {}\nRole: {:?}\nTrusted CA: {}\nTrusted CA pubkey: {}\nNode pubkey: {}\nHeight: {}\nBlocks: {}\nMempool: {}\nPeers: {}\nTip hash: {}",
         state.node.node_id,
         state.node.role,
         state.trusted_ca_id,
@@ -79,45 +89,44 @@ pub fn cmd_status(data_dir: &Path) -> Result<String, CommandError> {
         chain.height(),
         chain.blocks().len(),
         state.mempool.len(),
+        state.peers.len(),
         chain.tip().hash
     ))
 }
 
-pub fn cmd_submit_tx(
-    data_dir: &Path,
-    id: String,
-    from: String,
-    to: String,
-    amount: u64,
-    nonce: u64,
-    signature: String,
-) -> Result<String, CommandError> {
-    if id.trim().is_empty() || from.trim().is_empty() || to.trim().is_empty() {
+pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, CommandError> {
+    if args.id.trim().is_empty() || args.from.trim().is_empty() || args.to.trim().is_empty() {
         return Err(CommandError::InvalidInput(
             "id/from/to must not be empty".to_string(),
         ));
     }
     let mut state = storage::load_state(data_dir)?;
-    if state.mempool.iter().any(|tx| tx.id == id) {
+    if state.mempool.iter().any(|tx| tx.id == args.id) {
         return Err(CommandError::InvalidInput(format!(
             "transaction '{}' already exists in mempool",
-            id
+            args.id
         )));
     }
-    state.mempool.push(Transaction::new(
-        id.clone(),
-        from,
-        to,
-        amount,
-        nonce,
-        signature,
-    ));
+    let tx = Transaction::new(
+        args.id.clone(),
+        args.from,
+        args.to,
+        args.amount,
+        args.nonce,
+        args.signature,
+    );
+    state.mempool.push(tx.clone());
     storage::save_state(data_dir, &state)?;
-    Ok(format!(
+    let mut msg = format!(
         "Transaction '{}' added to mempool (size: {})",
-        id,
+        args.id,
         state.mempool.len()
-    ))
+    );
+    if args.broadcast {
+        let b = crate::network::cmd_broadcast_tx(data_dir, tx)?;
+        msg.push_str(&format!("\n{b}"));
+    }
+    Ok(msg)
 }
 
 pub fn cmd_propose_block(
@@ -125,6 +134,7 @@ pub fn cmd_propose_block(
     timestamp: u64,
     nonce: u64,
     allow_empty: bool,
+    broadcast: bool,
 ) -> Result<String, CommandError> {
     let mut state = storage::load_state(data_dir)?;
     if state.mempool.is_empty() && !allow_empty {
@@ -151,6 +161,7 @@ pub fn cmd_propose_block(
     let signature = storage::sign_block_header_for_node(data_dir, &state, &header)?;
     let block = Block::new_signed(header, state.mempool.clone(), signature);
     let tx_count = block.transactions.len();
+    let block_for_broadcast = block.clone();
 
     chain.append_block(block, &state.node, &state.revocations, timestamp)?;
     let new_height = chain.height();
@@ -159,10 +170,15 @@ pub fn cmd_propose_block(
     state.mempool.clear();
     storage::save_state(data_dir, &state)?;
 
-    Ok(format!(
+    let mut msg = format!(
         "Block proposed by '{}'. Height: {}. Tx included: {}. Tip hash: {}",
         proposer_name, new_height, tx_count, tip_hash
-    ))
+    );
+    if broadcast {
+        let b = crate::network::cmd_broadcast_block(data_dir, block_for_broadcast, timestamp)?;
+        msg.push_str(&format!("\n{b}"));
+    }
+    Ok(msg)
 }
 
 pub fn cmd_verify(data_dir: &Path) -> Result<String, CommandError> {
@@ -173,6 +189,22 @@ pub fn cmd_verify(data_dir: &Path) -> Result<String, CommandError> {
         chain.height(),
         chain.blocks().len()
     ))
+}
+
+pub fn cmd_peer_add(data_dir: &Path, addr: String) -> Result<String, CommandError> {
+    crate::network::cmd_peer_add(data_dir, addr)
+}
+
+pub fn cmd_peers(data_dir: &Path) -> Result<String, CommandError> {
+    crate::network::cmd_peers_list(data_dir)
+}
+
+pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
+    crate::network::cmd_sync(data_dir, peer)
+}
+
+pub fn cmd_serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
+    crate::network::serve(data_dir, listen)
 }
 #[cfg(test)]
 mod tests {
@@ -237,15 +269,18 @@ mod tests {
         init_validator(&dir);
         cmd_submit_tx(
             &dir,
-            "tx1".into(),
-            "alice".into(),
-            "bob".into(),
-            10,
-            1,
-            "sig".into(),
+            SubmitTxArgs {
+                id: "tx1".into(),
+                from: "alice".into(),
+                to: "bob".into(),
+                amount: 10,
+                nonce: 1,
+                signature: "sig".into(),
+                broadcast: false,
+            },
         )
         .unwrap();
-        let out = cmd_propose_block(&dir, 150, 0, false).unwrap();
+        let out = cmd_propose_block(&dir, 150, 0, false, false).unwrap();
         assert!(out.contains("Height: 1"));
         let status = cmd_status(&dir).unwrap();
         assert!(status.contains("Height: 1"));
@@ -269,7 +304,7 @@ mod tests {
             },
         )
         .unwrap();
-        let err = cmd_propose_block(&dir, 150, 0, true).unwrap_err();
+        let err = cmd_propose_block(&dir, 150, 0, true, false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("not authorized") || msg.contains("role") || msg.contains("Missing"));
         let _ = fs::remove_dir_all(dir);
@@ -279,9 +314,32 @@ mod tests {
     fn duplicate_tx_rejected() {
         let dir = temp_dir("dup");
         init_validator(&dir);
-        cmd_submit_tx(&dir, "tx1".into(), "a".into(), "b".into(), 1, 1, "s".into()).unwrap();
-        let err = cmd_submit_tx(&dir, "tx1".into(), "a".into(), "b".into(), 1, 2, "s".into())
-            .unwrap_err();
+        cmd_submit_tx(
+            &dir,
+            SubmitTxArgs {
+                id: "tx1".into(),
+                from: "a".into(),
+                to: "b".into(),
+                amount: 1,
+                nonce: 1,
+                signature: "s".into(),
+                broadcast: false,
+            },
+        )
+        .unwrap();
+        let err = cmd_submit_tx(
+            &dir,
+            SubmitTxArgs {
+                id: "tx1".into(),
+                from: "a".into(),
+                to: "b".into(),
+                amount: 1,
+                nonce: 2,
+                signature: "s".into(),
+                broadcast: false,
+            },
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("already exists"));
         let _ = fs::remove_dir_all(dir);
     }
