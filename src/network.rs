@@ -5,7 +5,10 @@ use crate::storage::{self, NodeState};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
@@ -13,6 +16,9 @@ const MAX_BLOCK_TRANSACTIONS: usize = 10_000;
 const MAX_CHAIN_BLOCKS: usize = 100_000;
 const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_WORKERS: usize = 8;
+const CLIENT_QUEUE_CAPACITY: usize = 32;
+const MAX_ACTIVE_CLIENTS: usize = CLIENT_WORKERS + CLIENT_QUEUE_CAPACITY;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -133,18 +139,63 @@ fn validate_network_limits(state: &NodeState) -> Result<(), CommandError> {
     Ok(())
 }
 
+type ClientJob = (PathBuf, TcpStream, SyncSender<()>);
+
+fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
+    loop {
+        let job = {
+            let receiver = match receiver.lock() {
+                Ok(receiver) => receiver,
+                Err(_) => return,
+            };
+            receiver.recv()
+        };
+        match job {
+            Ok((data_dir, stream, slot_returner)) => {
+                if let Err(error) = handle_client(&data_dir, stream) {
+                    eprintln!("connection error: {error}");
+                }
+                let _ = slot_returner.try_send(());
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn spawn_client_workers(receiver: Receiver<ClientJob>) {
+    let receiver = Arc::new(Mutex::new(receiver));
+    for _ in 0..CLIENT_WORKERS {
+        let receiver = Arc::clone(&receiver);
+        thread::spawn(move || client_worker(receiver));
+    }
+}
+
 pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
     let listener = TcpListener::bind(listen)
         .map_err(|e| CommandError::InvalidInput(format!("bind {listen}: {e}")))?;
+    let (sender, receiver) = mpsc::sync_channel(CLIENT_QUEUE_CAPACITY);
+    let (slots, available_slots) = mpsc::sync_channel(MAX_ACTIVE_CLIENTS);
+    for _ in 0..MAX_ACTIVE_CLIENTS {
+        slots
+            .send(())
+            .map_err(|error| CommandError::InvalidInput(error.to_string()))?;
+    }
+    spawn_client_workers(receiver);
     println!("CReamChain node listening on {listen}");
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if let Err(e) = handle_client(data_dir, stream) {
-                    eprintln!("connection error: {e}");
+                if available_slots.recv().is_err() {
+                    break;
+                }
+                let slot_returner = slots.clone();
+                if let Err(error) = sender.send((data_dir.to_path_buf(), stream, slot_returner)) {
+                    let _ = slots.try_send(());
+                    eprintln!("connection queue error: {error}");
+                    break;
                 }
             }
-            Err(e) => eprintln!("accept error: {e}"),
+            Err(error) => eprintln!("accept error: {error}"),
         }
     }
     Ok("server stopped".to_string())
@@ -517,6 +568,16 @@ mod tests {
         fs::create_dir_all(dir_b).unwrap();
         fs::write(dir_a.join(crate::storage::CA_KEY_FILE_NAME), &hex).unwrap();
         fs::write(dir_b.join(crate::storage::CA_KEY_FILE_NAME), &hex).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [
+                dir_a.join(crate::storage::CA_KEY_FILE_NAME),
+                dir_b.join(crate::storage::CA_KEY_FILE_NAME),
+            ] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
     }
 
     fn init_validator(dir: &Path, node_id: &str, serial: &str) {
@@ -534,6 +595,11 @@ mod tests {
             dir,
             InitArgs {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                trusted_ca_public_key_file: None,
+                node_certificate_file: None,
+                revocation_list_file: None,
+                provision_local_ca: true,
                 node_id: node_id.into(),
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: serial.into(),
@@ -545,6 +611,42 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn slow_client_does_not_block_other_clients() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let first_client = TcpStream::connect(address).unwrap();
+        let first_stream = listener.accept().unwrap().0;
+        let mut first_client = first_client;
+        first_client.write_all(b"{").unwrap();
+        let second_client = TcpStream::connect(address).unwrap();
+        let second_stream = listener.accept().unwrap().0;
+        let (sender, receiver) = mpsc::sync_channel(CLIENT_QUEUE_CAPACITY);
+        let (slots, _available_slots) = mpsc::sync_channel(MAX_ACTIVE_CLIENTS);
+        spawn_client_workers(receiver);
+        sender
+            .send((PathBuf::from("unused"), first_stream, slots.clone()))
+            .unwrap();
+        sender
+            .send((PathBuf::from("unused"), second_stream, slots.clone()))
+            .unwrap();
+
+        let mut second_client = second_client;
+        second_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        second_client.write_all(b"{\"type\":\"ping\"}\n").unwrap();
+        let mut response = String::new();
+        BufReader::new(second_client.try_clone().unwrap())
+            .read_line(&mut response)
+            .unwrap();
+        assert!(response.contains("pong"));
+        drop(second_client);
+        first_client.write_all(b"\n").unwrap();
+        drop(first_client);
+        drop(sender);
     }
 
     #[test]

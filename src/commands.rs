@@ -12,6 +12,11 @@ pub enum CommandError {
 
 pub struct InitArgs {
     pub trusted_ca_id: String,
+    pub trusted_ca_public_key: Option<String>,
+    pub trusted_ca_public_key_file: Option<std::path::PathBuf>,
+    pub node_certificate_file: Option<std::path::PathBuf>,
+    pub revocation_list_file: Option<std::path::PathBuf>,
+    pub provision_local_ca: bool,
     pub node_id: String,
     pub role: NodeRole,
     pub cert_serial: String,
@@ -55,12 +60,74 @@ impl From<ChainError> for CommandError {
 }
 
 pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError> {
+    if args.role == NodeRole::AuthorizedValidator
+        && !args.provision_local_ca
+        && args.node_certificate_file.is_none()
+    {
+        return Err(CommandError::InvalidInput(
+            "--node-certificate-file is required for validators".into(),
+        ));
+    }
+    if args.role == NodeRole::Observer && args.node_certificate_file.is_some() {
+        return Err(CommandError::InvalidInput(
+            "--node-certificate-file is not valid for observers".into(),
+        ));
+    }
+    if !args.provision_local_ca && args.revocation_list_file.is_none() {
+        return Err(CommandError::InvalidInput(
+            "--revocation-list-file is required unless --provision-local-ca is set".into(),
+        ));
+    }
+    if args.provision_local_ca
+        && (args.trusted_ca_public_key.is_some()
+            || args.trusted_ca_public_key_file.is_some()
+            || args.node_certificate_file.is_some()
+            || args.revocation_list_file.is_some())
+    {
+        return Err(CommandError::InvalidInput(
+            "local CA provisioning conflicts with external certificate material".into(),
+        ));
+    }
+    if !args.provision_local_ca
+        && args.trusted_ca_public_key.is_none()
+        && args.trusted_ca_public_key_file.is_none()
+    {
+        return Err(CommandError::InvalidInput(
+            "--trusted-ca-public-key or --trusted-ca-public-key-file is required unless --provision-local-ca is set".into(),
+        ));
+    }
+    let trusted_ca_public_key = args
+        .trusted_ca_public_key_file
+        .map(|path| std::fs::read_to_string(path).map(|raw| raw.trim().to_string()))
+        .transpose()
+        .map_err(StorageError::Io)?
+        .or(args.trusted_ca_public_key);
     let node_id = args.node_id.clone();
+    let node_certificate = args
+        .node_certificate_file
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .map_err(StorageError::Io)
+                .and_then(|raw| serde_json::from_str(&raw).map_err(StorageError::Json))
+        })
+        .transpose()?;
+    let revocations = args
+        .revocation_list_file
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .map_err(StorageError::Io)
+                .and_then(|raw| serde_json::from_str(&raw).map_err(StorageError::Json))
+        })
+        .transpose()?;
     let state = storage::init_state(
         data_dir,
         InitConfig {
             trusted_ca_id: args.trusted_ca_id,
+            trusted_ca_public_key,
             node_id: node_id.clone(),
+            node_certificate,
+            revocations,
+            provision_local_ca: args.provision_local_ca,
             role: args.role,
             cert_serial: args.cert_serial,
             cert_not_before: args.cert_not_before,
@@ -237,6 +304,11 @@ mod tests {
             dir,
             InitArgs {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                trusted_ca_public_key_file: None,
+                node_certificate_file: None,
+                revocation_list_file: None,
+                provision_local_ca: true,
                 node_id: "node-1".into(),
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
@@ -251,12 +323,45 @@ mod tests {
     }
 
     #[test]
+    fn init_requires_explicit_ca_provisioning_or_external_material() {
+        let dir = temp_dir("init_requires_provisioning");
+        let error = cmd_init(
+            &dir,
+            InitArgs {
+                trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                trusted_ca_public_key_file: None,
+                node_certificate_file: None,
+                revocation_list_file: None,
+                provision_local_ca: false,
+                node_id: "node-1".into(),
+                role: NodeRole::AuthorizedValidator,
+                cert_serial: "s1".into(),
+                cert_not_before: 0,
+                cert_not_after: u64::MAX,
+                timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--node-certificate-file"));
+        assert!(!storage::ca_key_path(&dir).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn init_status_verify_flow() {
         let dir = temp_dir("flow");
         let msg = cmd_init(
             &dir,
             InitArgs {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                trusted_ca_public_key_file: None,
+                node_certificate_file: None,
+                revocation_list_file: None,
+                provision_local_ca: true,
                 node_id: "node-1".into(),
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
@@ -309,6 +414,11 @@ mod tests {
             &dir,
             InitArgs {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                trusted_ca_public_key_file: None,
+                node_certificate_file: None,
+                revocation_list_file: None,
+                provision_local_ca: true,
                 node_id: "node-observer".into(),
                 role: NodeRole::Observer,
                 cert_serial: "s1".into(),

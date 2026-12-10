@@ -4,7 +4,21 @@ This compose setup runs 3 local CReamChain nodes (`node1`, `node2`, `node3`) on 
 
 ## Before running
 - Make sure Docker Desktop is running.
-- This is a local MVP setup (TCP JSON-lines, no TLS/auth, shared local CA key volume).
+- This is a local MVP setup (TCP JSON-lines, no TLS/auth). It requires pre-provisioned public trust material under `provisioning/trust/` and per-node files under `provisioning/node-1/` and `provisioning/node-2/`. Never place the CA private key in these directories or mount it into validator containers. These mounted node provisioning directories still expose node private keys to the corresponding container; the entrypoint copies each key to its writable data volume. Unix key files must not be accessible by group/other users. Windows ACLs and host/volume encryption remain operator responsibilities.
+
+## Provisioning files
+
+Before starting, provision these files outside the node containers:
+
+- `provisioning/trust/ca.pub` - trusted CA public key as hex (read from file by `init`, not exposed as a process argument).
+- `provisioning/trust/revocations.json` - CA-signed `RevocationList` JSON for `creamchain-local` / `creamchain-main`.
+- `provisioning/node-1/node.key` and `provisioning/node-2/node.key` - each node's Ed25519 private key as hex.
+- Per-node `node-identity.txt` in `node-1/` and `node-2/`, containing `node-id|validator|serial|not-before|not-after`.
+- `provisioning/node-1/node-certificate.json` and `provisioning/node-2/node-certificate.json` - corresponding CA-signed `NodeCertificate` JSON.
+
+The compose mounts each node's provisioning directory into its own container, so use distinct matching certificates and keys. The entrypoint copies each node key into its writable data volume with mode `0600`; keep provisioning directories private on the Docker host.
+
+The CLI does not yet include a CA/provisioning utility. Generate and sign this material in a separate trusted CA workflow. `init --provision-local-ca` is an explicit development-only mode and must not be used for validator deployments.
 
 ## Start
 From `CReamChainCLI/`:

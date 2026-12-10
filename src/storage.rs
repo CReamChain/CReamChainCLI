@@ -8,7 +8,8 @@ use crate::manifest::MANIFEST_VERSION;
 use crate::manifest::NetworkManifest;
 use crate::model::{Block, Transaction};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -156,14 +157,48 @@ pub fn save_state(data_dir: &Path, state: &NodeState) -> Result<(), StorageError
 }
 
 fn write_key_file(path: &Path, hex_key: &str) -> Result<(), StorageError> {
-    fs::write(path, hex_key)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(hex_key.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn validate_key_file_permissions(path: &Path) -> Result<(), StorageError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StorageError::MissingKey(path.to_path_buf()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(StorageError::InvalidState(format!(
+            "key path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(StorageError::InvalidState(format!(
+                "key file permissions expose the key to group/others: {}",
+                path.display()
+            )));
+        }
+    }
     Ok(())
 }
 
 fn read_key_file(path: &Path) -> Result<String, StorageError> {
-    if !path.exists() {
-        return Err(StorageError::MissingKey(path.to_path_buf()));
-    }
+    validate_key_file_permissions(path)?;
     Ok(fs::read_to_string(path)?.trim().to_string())
 }
 
@@ -180,7 +215,10 @@ pub fn load_ca_signing_key(data_dir: &Path) -> Result<ed25519_dalek::SigningKey,
 #[derive(Clone)]
 pub struct InitConfig {
     pub trusted_ca_id: String,
+    pub trusted_ca_public_key: Option<String>,
     pub node_id: String,
+    pub node_certificate: Option<NodeCertificate>,
+    pub revocations: Option<RevocationList>,
     pub role: NodeRole,
     pub cert_serial: String,
     pub cert_not_before: u64,
@@ -188,6 +226,7 @@ pub struct InitConfig {
     pub timestamp: u64,
     pub network_id: String,
     pub chain_id: String,
+    pub provision_local_ca: bool,
 }
 
 pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, StorageError> {
@@ -197,54 +236,137 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
     }
     fs::create_dir_all(data_dir)?;
 
-    // Local CA keypair (MVP convenience for local bootstrap; do not commit key files).
-    // If ca.key is pre-seeded in data dir, reuse it (enables multi-node setups sharing one CA).
-    let ca_signing = if ca_key_path(data_dir).exists() {
-        load_ca_signing_key(data_dir)?
-    } else {
-        let k = generate_signing_key()?;
-        write_key_file(&ca_key_path(data_dir), &signing_key_to_hex(&k))?;
-        k
-    };
-    let ca_public_key = verifying_key_to_hex(&ca_signing.verifying_key());
-
-    // Node keypair is always created (or reused if pre-seeded).
-    let node_signing = if node_key_path(data_dir).exists() {
-        load_node_signing_key(data_dir)?
-    } else {
-        let k = generate_signing_key()?;
-        write_key_file(&node_key_path(data_dir), &signing_key_to_hex(&k))?;
-        k
-    };
-    let node_public_key = verifying_key_to_hex(&node_signing.verifying_key());
-
-    let certificate = match config.role {
-        NodeRole::AuthorizedValidator => {
-            let mut cert = NodeCertificate {
-                version: MANIFEST_VERSION,
-                network_id: config.network_id.clone(),
-                chain_id: config.chain_id.clone(),
-                node_id: config.node_id.clone(),
-                role: config.role,
-                usage: "block-signing".into(),
-                algorithm: "ed25519".into(),
-                issuer_ca_id: config.trusted_ca_id.clone(),
-                serial: config.cert_serial.clone(),
-                not_before: config.cert_not_before,
-                not_after: config.cert_not_after,
-                node_public_key: node_public_key.clone(),
-                ca_signature: String::new(),
-            };
-            cert.ca_signature = sign_payload_hex(&ca_signing, &cert.payload_bytes());
-            Some(cert)
+    if config.provision_local_ca
+        && (config.trusted_ca_public_key.is_some()
+            || config.node_certificate.is_some()
+            || config.revocations.is_some())
+    {
+        return Err(StorageError::InvalidState(
+            "local CA provisioning conflicts with externally issued materials".into(),
+        ));
+    }
+    if !config.provision_local_ca && config.trusted_ca_public_key.is_none() {
+        return Err(StorageError::InvalidState(
+            "trusted CA public key is required".into(),
+        ));
+    }
+    if !config.provision_local_ca && config.revocations.is_none() {
+        return Err(StorageError::InvalidState(
+            "signed revocation list is required".into(),
+        ));
+    }
+    if config.role == NodeRole::AuthorizedValidator
+        && !config.provision_local_ca
+        && config.node_certificate.is_none()
+    {
+        return Err(StorageError::InvalidState(
+            "node certificate is required for validators".into(),
+        ));
+    }
+    if config.provision_local_ca && config.role == NodeRole::Observer {
+        match fs::symlink_metadata(node_key_path(data_dir)) {
+            Ok(_) => {
+                return Err(StorageError::InvalidState(
+                    "observer init must not reuse a provisioned node private key".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        NodeRole::Observer => None,
+    }
+    if config.role == NodeRole::Observer && config.node_certificate.is_some() {
+        return Err(StorageError::InvalidState(
+            "observer init must not receive a validator certificate".into(),
+        ));
+    }
+    let (ca_public_key, public_key, certificate, revocations) = if config.provision_local_ca {
+        let ca_signing = match fs::symlink_metadata(ca_key_path(data_dir)) {
+            Ok(_) => load_ca_signing_key(data_dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let key = generate_signing_key()?;
+                write_key_file(&ca_key_path(data_dir), &signing_key_to_hex(&key))?;
+                key
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let node_signing = match fs::symlink_metadata(node_key_path(data_dir)) {
+            Ok(_) => load_node_signing_key(data_dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let key = generate_signing_key()?;
+                write_key_file(&node_key_path(data_dir), &signing_key_to_hex(&key))?;
+                key
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let node_public_key = verifying_key_to_hex(&node_signing.verifying_key());
+        let certificate = match config.role {
+            NodeRole::AuthorizedValidator => {
+                let mut cert = NodeCertificate {
+                    version: MANIFEST_VERSION,
+                    network_id: config.network_id.clone(),
+                    chain_id: config.chain_id.clone(),
+                    node_id: config.node_id.clone(),
+                    role: config.role,
+                    usage: "block-signing".into(),
+                    algorithm: "ed25519".into(),
+                    issuer_ca_id: config.trusted_ca_id.clone(),
+                    serial: config.cert_serial.clone(),
+                    not_before: config.cert_not_before,
+                    not_after: config.cert_not_after,
+                    node_public_key: node_public_key.clone(),
+                    ca_signature: String::new(),
+                };
+                cert.ca_signature = sign_payload_hex(&ca_signing, &cert.payload_bytes());
+                Some(cert)
+            }
+            NodeRole::Observer => None,
+        };
+        let mut revocations = RevocationList::new();
+        revocations.sign(
+            &config.trusted_ca_id,
+            &config.network_id,
+            &config.chain_id,
+            &ca_signing,
+        );
+        (
+            verifying_key_to_hex(&ca_signing.verifying_key()),
+            Some(node_public_key),
+            certificate,
+            revocations,
+        )
+    } else {
+        match fs::symlink_metadata(ca_key_path(data_dir)) {
+            Ok(_) => {
+                return Err(StorageError::InvalidState(
+                    "ca.key must not be present for provisioned init".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let ca_public_key = config.trusted_ca_public_key.ok_or_else(|| {
+            StorageError::InvalidState("trusted CA public key is required".into())
+        })?;
+        let (node_public_key, certificate) = match config.role {
+            NodeRole::AuthorizedValidator => {
+                let certificate = config.node_certificate.expect("validated above");
+                let key = load_node_signing_key(data_dir)?;
+                (
+                    Some(verifying_key_to_hex(&key.verifying_key())),
+                    Some(certificate),
+                )
+            }
+            NodeRole::Observer => (None, None),
+        };
+        let revocations = config.revocations.expect("validated above");
+        (ca_public_key, node_public_key, certificate, revocations)
     };
+    let node_public_key = public_key;
 
     let node = NodeIdentity {
         node_id: config.node_id.clone(),
         role: config.role,
-        public_key: Some(node_public_key.clone()),
+        public_key: node_public_key.clone(),
         certificate,
     };
 
@@ -261,13 +383,32 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
         manifest.chain_id.clone(),
         genesis,
     )?;
-    let mut revocations = RevocationList::new();
-    revocations.sign(
-        &manifest.trusted_ca_id,
-        &manifest.network_id,
-        &manifest.chain_id,
-        &ca_signing,
-    );
+    revocations
+        .verify(
+            &manifest.trusted_ca_id,
+            &manifest.trusted_ca_public_key,
+            &manifest.network_id,
+            &manifest.chain_id,
+        )
+        .map_err(StorageError::InvalidState)?;
+    if let Some(certificate) = &node.certificate {
+        let identity = NodeIdentity {
+            node_id: node.node_id.clone(),
+            role: node.role,
+            public_key: node.public_key.clone(),
+            certificate: Some(certificate.clone()),
+        };
+        crate::auth::can_sign_blocks(
+            &identity,
+            &manifest.trusted_ca_id,
+            &manifest.trusted_ca_public_key,
+            &manifest.network_id,
+            &manifest.chain_id,
+            &revocations,
+            current_unix_time()?,
+        )
+        .map_err(|e| StorageError::InvalidState(e.to_string()))?;
+    }
     let state = NodeState {
         manifest,
         node,
@@ -321,12 +462,16 @@ mod tests {
             &dir,
             InitConfig {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
                 node_id: "node-1".into(),
+                node_certificate: None,
+                revocations: None,
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
                 cert_not_after: u64::MAX,
                 timestamp: 100,
+                provision_local_ca: true,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
             },
@@ -343,16 +488,199 @@ mod tests {
     }
 
     #[test]
+    fn generated_key_files_are_private_on_unix() {
+        let dir = temp_dir("private_key_mode");
+        init_state(
+            &dir,
+            InitConfig {
+                trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                node_id: "node-1".into(),
+                node_certificate: None,
+                revocations: None,
+                role: NodeRole::AuthorizedValidator,
+                cert_serial: "s1".into(),
+                cert_not_before: 0,
+                cert_not_after: u64::MAX,
+                timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
+                provision_local_ca: true,
+            },
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [ca_key_path(&dir), node_key_path(&dir)] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_loader_rejects_broad_permissions_on_unix() {
+        let dir = temp_dir("broad_key_mode");
+        fs::create_dir_all(&dir).unwrap();
+        write_key_file(
+            &node_key_path(&dir),
+            &signing_key_to_hex(&generate_signing_key().unwrap()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(node_key_path(&dir), fs::Permissions::from_mode(0o644)).unwrap();
+            let error = load_node_signing_key(&dir).unwrap_err();
+            assert!(error.to_string().contains("expose the key to group/others"));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_loader_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("key_symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let real_key = dir.join("real-node.key");
+        write_key_file(
+            &real_key,
+            &signing_key_to_hex(&generate_signing_key().unwrap()),
+        )
+        .unwrap();
+        symlink(real_key, node_key_path(&dir)).unwrap();
+        let error = load_node_signing_key(&dir).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provisioned_validator_init_does_not_create_ca_private_key() {
+        use crate::auth::{NodeCertificate, RevocationList};
+        use crate::crypto::{generate_signing_key, sign_payload_hex};
+
+        let dir = temp_dir("provisioned_init");
+        fs::create_dir_all(&dir).unwrap();
+        let ca_key = generate_signing_key().unwrap();
+        let node_key = generate_signing_key().unwrap();
+        let node_public_key = verifying_key_to_hex(&node_key.verifying_key());
+        write_key_file(&node_key_path(&dir), &signing_key_to_hex(&node_key)).unwrap();
+        let mut certificate = NodeCertificate {
+            version: MANIFEST_VERSION,
+            network_id: "creamchain-local".into(),
+            chain_id: "creamchain-main".into(),
+            node_id: "node-provisioned".into(),
+            role: NodeRole::AuthorizedValidator,
+            usage: "block-signing".into(),
+            algorithm: "ed25519".into(),
+            issuer_ca_id: "local-ca".into(),
+            serial: "provisioned-serial".into(),
+            not_before: 0,
+            not_after: u64::MAX,
+            node_public_key,
+            ca_signature: String::new(),
+        };
+        certificate.ca_signature = sign_payload_hex(&ca_key, &certificate.payload_bytes());
+        let mut revocations = RevocationList::new();
+        revocations.sign("local-ca", "creamchain-local", "creamchain-main", &ca_key);
+        let config = InitConfig {
+            trusted_ca_id: "local-ca".into(),
+            trusted_ca_public_key: Some(verifying_key_to_hex(&ca_key.verifying_key())),
+            node_id: "node-provisioned".into(),
+            node_certificate: Some(certificate),
+            revocations: Some(revocations),
+            role: NodeRole::AuthorizedValidator,
+            cert_serial: "ignored-in-provisioned-mode".into(),
+            cert_not_before: 0,
+            cert_not_after: u64::MAX,
+            timestamp: 100,
+            network_id: "creamchain-local".into(),
+            chain_id: "creamchain-main".into(),
+            provision_local_ca: false,
+        };
+
+        let state = init_state(&dir, config).unwrap();
+        assert!(!ca_key_path(&dir).exists());
+        assert!(node_key_path(&dir).exists());
+        assert_eq!(state.node.node_id, "node-provisioned");
+        assert!(load_state(&dir).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provisioned_init_rejects_existing_ca_private_key() {
+        use crate::auth::{NodeCertificate, RevocationList};
+        use crate::crypto::{generate_signing_key, sign_payload_hex};
+
+        let dir = temp_dir("provisioned_ca_key_present");
+        fs::create_dir_all(&dir).unwrap();
+        let ca_key = generate_signing_key().unwrap();
+        let node_key = generate_signing_key().unwrap();
+        let node_public_key = verifying_key_to_hex(&node_key.verifying_key());
+        write_key_file(&node_key_path(&dir), &signing_key_to_hex(&node_key)).unwrap();
+        let mut certificate = NodeCertificate {
+            version: MANIFEST_VERSION,
+            network_id: "creamchain-local".into(),
+            chain_id: "creamchain-main".into(),
+            node_id: "node-provisioned".into(),
+            role: NodeRole::AuthorizedValidator,
+            usage: "block-signing".into(),
+            algorithm: "ed25519".into(),
+            issuer_ca_id: "local-ca".into(),
+            serial: "serial".into(),
+            not_before: 0,
+            not_after: u64::MAX,
+            node_public_key,
+            ca_signature: String::new(),
+        };
+        certificate.ca_signature = sign_payload_hex(&ca_key, &certificate.payload_bytes());
+        let mut revocations = RevocationList::new();
+        revocations.sign("local-ca", "creamchain-local", "creamchain-main", &ca_key);
+        write_key_file(&ca_key_path(&dir), "must-be-rejected").unwrap();
+        let error = init_state(
+            &dir,
+            InitConfig {
+                trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: Some(verifying_key_to_hex(&ca_key.verifying_key())),
+                node_id: "node-provisioned".into(),
+                node_certificate: Some(certificate),
+                revocations: Some(revocations),
+                role: NodeRole::AuthorizedValidator,
+                cert_serial: "serial".into(),
+                cert_not_before: 0,
+                cert_not_after: u64::MAX,
+                timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
+                provision_local_ca: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("ca.key must not be present"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn init_fails_when_already_initialized() {
         let dir = temp_dir("double_init");
         let cfg = InitConfig {
             trusted_ca_id: "local-ca".into(),
+            trusted_ca_public_key: None,
             node_id: "node-1".into(),
+            node_certificate: None,
+            revocations: None,
             role: NodeRole::AuthorizedValidator,
             cert_serial: "s1".into(),
             cert_not_before: 0,
             cert_not_after: u64::MAX,
             timestamp: 100,
+            provision_local_ca: true,
             network_id: "creamchain-local".into(),
             chain_id: "creamchain-main".into(),
         };
@@ -369,12 +697,16 @@ mod tests {
             &dir,
             InitConfig {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
                 node_id: "node-1".into(),
+                node_certificate: None,
+                revocations: None,
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
                 cert_not_after: u64::MAX,
                 timestamp: 100,
+                provision_local_ca: true,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
             },
@@ -396,12 +728,16 @@ mod tests {
             &dir,
             InitConfig {
                 trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
                 node_id: "node-1".into(),
+                node_certificate: None,
+                revocations: None,
                 role: NodeRole::AuthorizedValidator,
                 cert_serial: "s1".into(),
                 cert_not_before: 0,
                 cert_not_after: u64::MAX,
                 timestamp: 100,
+                provision_local_ca: true,
                 network_id: "creamchain-local".into(),
                 chain_id: "creamchain-main".into(),
             },

@@ -24,6 +24,16 @@ enum Commands {
     Init {
         #[arg(long, default_value = "local-ca")]
         trusted_ca_id: String,
+        #[arg(long, conflicts_with = "trusted_ca_public_key_file")]
+        trusted_ca_public_key: Option<String>,
+        #[arg(long)]
+        trusted_ca_public_key_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "provision_local_ca")]
+        node_certificate_file: Option<PathBuf>,
+        #[arg(long)]
+        revocation_list_file: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        provision_local_ca: bool,
         #[arg(long, default_value = "node-1")]
         node_id: String,
         #[arg(long, value_enum, default_value_t = RoleArg::Validator)]
@@ -114,6 +124,11 @@ fn main() {
     let result = match cli.command {
         Commands::Init {
             trusted_ca_id,
+            trusted_ca_public_key,
+            trusted_ca_public_key_file,
+            node_certificate_file,
+            revocation_list_file,
+            provision_local_ca,
             node_id,
             role,
             cert_serial,
@@ -126,6 +141,11 @@ fn main() {
             &cli.data_dir,
             InitArgs {
                 trusted_ca_id,
+                trusted_ca_public_key,
+                trusted_ca_public_key_file,
+                node_certificate_file,
+                revocation_list_file,
+                provision_local_ca,
                 node_id,
                 role: role.into(),
                 cert_serial,
