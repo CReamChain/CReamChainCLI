@@ -60,8 +60,6 @@ enum Commands {
         timestamp: u64,
         #[arg(long, default_value_t = 0)]
         block_nonce: u64,
-        #[arg(long, default_value = "LOCAL-BLOCK-SIG")]
-        signature: String,
         #[arg(long, default_value_t = false)]
         allow_empty: bool,
     },
@@ -119,15 +117,8 @@ fn main() {
         Commands::ProposeBlock {
             timestamp,
             block_nonce,
-            signature,
             allow_empty,
-        } => commands::cmd_propose_block(
-            &cli.data_dir,
-            timestamp,
-            block_nonce,
-            signature,
-            allow_empty,
-        ),
+        } => commands::cmd_propose_block(&cli.data_dir, timestamp, block_nonce, allow_empty),
         Commands::Verify => commands::cmd_verify(&cli.data_dir),
     };
 

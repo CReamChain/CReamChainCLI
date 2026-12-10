@@ -1,16 +1,23 @@
 use crate::auth::{NodeIdentity, RevocationList, can_sign_blocks};
+use crate::crypto::verify_payload_hex;
 use crate::model::{Block, BlockHeader, ChainError, Transaction};
 
 #[derive(Debug, Clone)]
 pub struct Blockchain {
     trusted_ca_id: String,
+    trusted_ca_public_key: String,
     blocks: Vec<Block>,
 }
 
 impl Blockchain {
-    pub fn new(trusted_ca_id: impl Into<String>, genesis: Block) -> Result<Self, ChainError> {
+    pub fn new(
+        trusted_ca_id: impl Into<String>,
+        trusted_ca_public_key: impl Into<String>,
+        genesis: Block,
+    ) -> Result<Self, ChainError> {
         let chain = Self {
             trusted_ca_id: trusted_ca_id.into(),
+            trusted_ca_public_key: trusted_ca_public_key.into(),
             blocks: vec![genesis],
         };
         chain.validate_basic()?;
@@ -19,10 +26,12 @@ impl Blockchain {
 
     pub fn from_blocks(
         trusted_ca_id: impl Into<String>,
+        trusted_ca_public_key: impl Into<String>,
         blocks: Vec<Block>,
     ) -> Result<Self, ChainError> {
         let chain = Self {
             trusted_ca_id: trusted_ca_id.into(),
+            trusted_ca_public_key: trusted_ca_public_key.into(),
             blocks,
         };
         chain.validate_basic()?;
@@ -37,12 +46,15 @@ impl Blockchain {
         &self.trusted_ca_id
     }
 
+    pub fn trusted_ca_public_key(&self) -> &str {
+        &self.trusted_ca_public_key
+    }
+
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
 
     pub fn tip(&self) -> &Block {
-        // Safe because constructor enforces non-empty chain.
         &self.blocks[self.blocks.len() - 1]
     }
 
@@ -92,6 +104,16 @@ impl Blockchain {
             });
         }
 
+        verify_payload_hex(
+            &block.header.proposer_public_key,
+            &Block::signing_payload(&block.header),
+            &block.proposer_signature,
+        )
+        .map_err(|e| ChainError::InvalidBlockSignature {
+            index: block.header.index,
+            reason: e.to_string(),
+        })?;
+
         Ok(())
     }
 
@@ -119,17 +141,34 @@ impl Blockchain {
         revocations: &RevocationList,
         now: u64,
     ) -> Result<(), ChainError> {
-        can_sign_blocks(proposer, &self.trusted_ca_id, revocations, now).map_err(|e| {
-            ChainError::UnauthorizedProposer {
-                node_id: proposer.node_id.clone(),
-                reason: e.to_string(),
-            }
+        can_sign_blocks(
+            proposer,
+            &self.trusted_ca_id,
+            &self.trusted_ca_public_key,
+            revocations,
+            now,
+        )
+        .map_err(|e| ChainError::UnauthorizedProposer {
+            node_id: proposer.node_id.clone(),
+            reason: e.to_string(),
         })?;
 
         if proposer.node_id != block.header.proposer_node_id {
             return Err(ChainError::UnauthorizedProposer {
                 node_id: proposer.node_id.clone(),
                 reason: "proposer identity does not match block header".to_string(),
+            });
+        }
+        let Some(cert) = &proposer.certificate else {
+            return Err(ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: "missing certificate".to_string(),
+            });
+        };
+        if cert.node_public_key != block.header.proposer_public_key {
+            return Err(ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: "block proposer public key does not match certificate".to_string(),
             });
         }
 
@@ -140,121 +179,214 @@ impl Blockchain {
         Ok(())
     }
 
-    pub fn build_next_block(
+    pub fn build_next_block_header(
         &self,
         timestamp: u64,
         proposer_node_id: impl Into<String>,
-        transactions: Vec<Transaction>,
-        proposer_signature: impl Into<String>,
+        proposer_public_key: impl Into<String>,
+        transactions: &[Transaction],
         nonce: u64,
-    ) -> Block {
-        let proposer_node_id = proposer_node_id.into();
-        let header = BlockHeader {
+    ) -> BlockHeader {
+        BlockHeader {
             index: self.tip().header.index + 1,
             prev_hash: self.tip().hash.clone(),
             timestamp,
-            tx_root: Block::calculate_tx_root(&transactions),
-            proposer_node_id,
+            tx_root: Block::calculate_tx_root(transactions),
+            proposer_node_id: proposer_node_id.into(),
+            proposer_public_key: proposer_public_key.into(),
             nonce,
-        };
-        Block::new(header, transactions, proposer_signature)
+        }
     }
 }
 
-pub fn make_genesis_block(timestamp: u64, proposer_node_id: impl Into<String>) -> Block {
-    let proposer_node_id = proposer_node_id.into();
+pub fn make_genesis_block(
+    timestamp: u64,
+    proposer_node_id: impl Into<String>,
+    proposer_public_key: impl Into<String>,
+    proposer_signature: impl Into<String>,
+) -> Block {
     let transactions: Vec<Transaction> = Vec::new();
     let header = BlockHeader {
         index: 0,
         prev_hash: "GENESIS".to_string(),
         timestamp,
         tx_root: Block::calculate_tx_root(&transactions),
-        proposer_node_id,
+        proposer_node_id: proposer_node_id.into(),
+        proposer_public_key: proposer_public_key.into(),
         nonce: 0,
     };
-    // Genesis is bootstrapped by the system in this MVP.
-    Block::new(header, transactions, "GENESIS-SYSTEM-SIGNATURE")
+    Block::new_signed(header, transactions, proposer_signature)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{NodeCertificate, NodeRole, RevocationRecord};
+    use crate::auth::{NodeCertificate, NodeRole, RevocationList, RevocationRecord};
+    use crate::crypto::{generate_signing_key, sign_payload_hex, verifying_key_to_hex};
 
-    fn trusted_ca() -> &'static str {
-        "local-ca"
+    fn setup_ca() -> (String, String, ed25519_dalek::SigningKey) {
+        let ca = generate_signing_key().unwrap();
+        let ca_pub = verifying_key_to_hex(&ca.verifying_key());
+        ("local-ca".to_string(), ca_pub, ca)
     }
 
-    fn identity(node_id: &str, serial: &str) -> NodeIdentity {
-        NodeIdentity {
+    fn make_identity(
+        ca: &ed25519_dalek::SigningKey,
+        ca_id: &str,
+        node_id: &str,
+        serial: &str,
+    ) -> (NodeIdentity, ed25519_dalek::SigningKey) {
+        let node_sk = generate_signing_key().unwrap();
+        let node_pub = verifying_key_to_hex(&node_sk.verifying_key());
+        let mut cert = NodeCertificate {
             node_id: node_id.to_string(),
-            role: NodeRole::AuthorizedValidator,
-            certificate: Some(NodeCertificate {
+            issuer_ca_id: ca_id.to_string(),
+            serial: serial.to_string(),
+            not_before: 100,
+            not_after: 200,
+            node_public_key: node_pub.clone(),
+            ca_signature: String::new(),
+        };
+        cert.ca_signature = sign_payload_hex(ca, &cert.payload_bytes());
+        (
+            NodeIdentity {
                 node_id: node_id.to_string(),
-                issuer_ca_id: trusted_ca().to_string(),
-                serial: serial.to_string(),
-                not_before: 100,
-                not_after: 200,
-                ca_signature: format!("CA-SIG:{}:{}:test", trusted_ca(), node_id),
-            }),
-        }
+                role: NodeRole::AuthorizedValidator,
+                public_key: Some(node_pub),
+                certificate: Some(cert),
+            },
+            node_sk,
+        )
+    }
+
+    fn sign_header(node_sk: &ed25519_dalek::SigningKey, header: &BlockHeader) -> String {
+        sign_payload_hex(node_sk, &Block::signing_payload(header))
+    }
+
+    fn make_signed_genesis(
+        ca: &ed25519_dalek::SigningKey,
+        ca_id: &str,
+    ) -> (
+        Blockchain,
+        NodeIdentity,
+        ed25519_dalek::SigningKey,
+        String,
+        String,
+    ) {
+        let (identity, node_sk) = make_identity(ca, ca_id, "node-1", "s1");
+        let ca_pub = verifying_key_to_hex(&ca.verifying_key());
+        let tmp = BlockHeader {
+            index: 0,
+            prev_hash: "GENESIS".into(),
+            timestamp: 100,
+            tx_root: Block::calculate_tx_root(&[]),
+            proposer_node_id: identity.node_id.clone(),
+            proposer_public_key: identity.public_key.clone().unwrap(),
+            nonce: 0,
+        };
+        let sig = sign_header(&node_sk, &tmp);
+        let genesis = make_genesis_block(
+            100,
+            &identity.node_id,
+            identity.public_key.clone().unwrap(),
+            sig,
+        );
+        let chain = Blockchain::new(ca_id, ca_pub.clone(), genesis).unwrap();
+        (chain, identity, node_sk, ca_id.to_string(), ca_pub)
     }
 
     #[test]
     fn genesis_chain_is_valid() {
-        let genesis = make_genesis_block(100, "node-1");
-        let chain = Blockchain::new(trusted_ca(), genesis).expect("genesis should be valid");
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (chain, _, _, _, _) = make_signed_genesis(&ca, &ca_id);
         assert_eq!(chain.height(), 0);
         assert_eq!(chain.blocks().len(), 1);
     }
 
     #[test]
     fn authorized_node_can_append_block() {
-        let node = identity("node-1", "s1");
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
         let revocations = RevocationList::new();
-        let genesis = make_genesis_block(100, &node.node_id);
-        let mut chain = Blockchain::new(trusted_ca(), genesis).unwrap();
-
         let tx = Transaction::new("tx-1", "alice", "bob", 10, 1, "sig");
-        let block = chain.build_next_block(110, &node.node_id, vec![tx], "sig-node-1", 0);
+        let header = chain.build_next_block_header(
+            110,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            std::slice::from_ref(&tx),
+            0,
+        );
+        let sig = sign_header(&node_sk, &header);
+        let block = Block::new_signed(header, vec![tx], sig);
         chain.append_block(block, &node, &revocations, 150).unwrap();
-
         assert_eq!(chain.height(), 1);
-        assert_eq!(chain.tip().header.index, 1);
     }
 
     #[test]
     fn revoked_node_cannot_append_block() {
-        let node = identity("node-1", "s1");
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
         let mut revocations = RevocationList::new();
         revocations.revoke(RevocationRecord {
-            serial: "s1".to_string(),
+            serial: "s1".into(),
             revoked_at: 120,
-            reason: "key compromise".to_string(),
+            reason: "key compromise".into(),
         });
-
-        let genesis = make_genesis_block(100, &node.node_id);
-        let mut chain = Blockchain::new(trusted_ca(), genesis).unwrap();
-        let block = chain.build_next_block(130, &node.node_id, vec![], "sig-node-1", 0);
+        let header = chain.build_next_block_header(
+            130,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let sig = sign_header(&node_sk, &header);
+        let block = Block::new_signed(header, vec![], sig);
         let err = chain
             .append_block(block, &node, &revocations, 150)
             .unwrap_err();
-
         assert!(matches!(err, ChainError::UnauthorizedProposer { .. }));
     }
 
     #[test]
     fn tampered_block_hash_is_rejected() {
-        let node = identity("node-1", "s1");
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
         let revocations = RevocationList::new();
-        let genesis = make_genesis_block(100, &node.node_id);
-        let mut chain = Blockchain::new(trusted_ca(), genesis).unwrap();
-        let mut block = chain.build_next_block(110, &node.node_id, vec![], "sig-node-1", 0);
+        let header = chain.build_next_block_header(
+            110,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let sig = sign_header(&node_sk, &header);
+        let mut block = Block::new_signed(header, vec![], sig);
         block.hash = "deadbeef".to_string();
-
         let err = chain
             .append_block(block, &node, &revocations, 150)
             .unwrap_err();
         assert!(matches!(err, ChainError::InvalidHash { index: 1 }));
+    }
+
+    #[test]
+    fn invalid_block_signature_is_rejected() {
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, _node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
+        let revocations = RevocationList::new();
+        let header = chain.build_next_block_header(
+            110,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let bad_sig = "00".repeat(64);
+        let block = Block::new_signed(header, vec![], bad_sig);
+        let err = chain
+            .append_block(block, &node, &revocations, 150)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ChainError::InvalidBlockSignature { index: 1, .. }
+        ));
     }
 }

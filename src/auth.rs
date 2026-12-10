@@ -1,3 +1,4 @@
+use crate::crypto::verify_payload_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -9,10 +10,7 @@ pub enum NodeRole {
     Observer,
 }
 
-/// Certificate issued by an internal CA for a node identity.
-///
-/// NOTE: Cryptographic signature verification is not implemented yet.
-/// This is a domain-model placeholder for policy checks and tests.
+/// Certificate issued by an internal CA for a node identity (MVP format).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCertificate {
     pub node_id: String,
@@ -20,11 +18,25 @@ pub struct NodeCertificate {
     pub serial: String,
     pub not_before: u64,
     pub not_after: u64,
-    /// Placeholder for CA signature material.
+    pub node_public_key: String,
+    /// Ed25519 signature (hex) by CA over certificate payload.
     pub ca_signature: String,
 }
 
 impl NodeCertificate {
+    pub fn payload_bytes(&self) -> Vec<u8> {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.node_id,
+            self.issuer_ca_id,
+            self.serial,
+            self.not_before,
+            self.not_after,
+            self.node_public_key
+        )
+        .into_bytes()
+    }
+
     pub fn is_time_valid(&self, now: u64) -> bool {
         now >= self.not_before && now <= self.not_after
     }
@@ -60,6 +72,7 @@ impl RevocationList {
 pub struct NodeIdentity {
     pub node_id: String,
     pub role: NodeRole,
+    pub public_key: Option<String>,
     pub certificate: Option<NodeCertificate>,
 }
 
@@ -67,11 +80,13 @@ pub struct NodeIdentity {
 pub enum AuthorizationError {
     RoleNotAllowed,
     MissingCertificate,
+    MissingPublicKey,
+    PublicKeyMismatch,
     UntrustedIssuer { issuer_ca_id: String },
     CertificateNotYetValid,
     CertificateExpired,
     CertificateRevoked { serial: String },
-    InvalidCertificateSignature,
+    InvalidCertificateSignature(String),
 }
 
 impl std::fmt::Display for AuthorizationError {
@@ -79,6 +94,8 @@ impl std::fmt::Display for AuthorizationError {
         match self {
             Self::RoleNotAllowed => write!(f, "node role is not allowed to sign blocks"),
             Self::MissingCertificate => write!(f, "missing node certificate"),
+            Self::MissingPublicKey => write!(f, "missing node public key"),
+            Self::PublicKeyMismatch => write!(f, "node public key does not match certificate"),
             Self::UntrustedIssuer { issuer_ca_id } => {
                 write!(f, "untrusted certificate issuer: {issuer_ca_id}")
             }
@@ -87,7 +104,7 @@ impl std::fmt::Display for AuthorizationError {
             Self::CertificateRevoked { serial } => {
                 write!(f, "certificate is revoked (serial: {serial})")
             }
-            Self::InvalidCertificateSignature => write!(f, "invalid CA signature"),
+            Self::InvalidCertificateSignature(e) => write!(f, "invalid CA signature: {e}"),
         }
     }
 }
@@ -95,17 +112,10 @@ impl std::fmt::Display for AuthorizationError {
 impl std::error::Error for AuthorizationError {}
 
 /// Checks whether a node may propose/sign blocks.
-///
-/// MVP policy:
-/// - role must be `AuthorizedValidator`
-/// - certificate must exist
-/// - certificate issuer must match trusted internal CA
-/// - certificate must be time-valid
-/// - certificate must not be revoked
-/// - CA signature placeholder must be non-empty and match expected format
 pub fn can_sign_blocks(
     identity: &NodeIdentity,
     trusted_ca_id: &str,
+    trusted_ca_public_key: &str,
     revocations: &RevocationList,
     now: u64,
 ) -> Result<(), AuthorizationError> {
@@ -117,18 +127,26 @@ pub fn can_sign_blocks(
         .certificate
         .as_ref()
         .ok_or(AuthorizationError::MissingCertificate)?;
+    let node_pub = identity
+        .public_key
+        .as_ref()
+        .ok_or(AuthorizationError::MissingPublicKey)?;
 
     if cert.issuer_ca_id != trusted_ca_id {
         return Err(AuthorizationError::UntrustedIssuer {
             issuer_ca_id: cert.issuer_ca_id.clone(),
         });
     }
-
-    // Placeholder "signature verification": real PKI verification will replace this.
-    let expected_prefix = format!("CA-SIG:{trusted_ca_id}:{}:", cert.node_id);
-    if cert.ca_signature.is_empty() || !cert.ca_signature.starts_with(&expected_prefix) {
-        return Err(AuthorizationError::InvalidCertificateSignature);
+    if &cert.node_public_key != node_pub || cert.node_id != identity.node_id {
+        return Err(AuthorizationError::PublicKeyMismatch);
     }
+
+    verify_payload_hex(
+        trusted_ca_public_key,
+        &cert.payload_bytes(),
+        &cert.ca_signature,
+    )
+    .map_err(|e| AuthorizationError::InvalidCertificateSignature(e.to_string()))?;
 
     if now < cert.not_before {
         return Err(AuthorizationError::CertificateNotYetValid);
@@ -144,80 +162,116 @@ pub fn can_sign_blocks(
 
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{generate_signing_key, sign_payload_hex, verifying_key_to_hex};
 
-    fn trusted_ca() -> &'static str {
-        "local-ca"
+    fn setup() -> (String, String, ed25519_dalek::SigningKey) {
+        let ca = generate_signing_key().unwrap();
+        let ca_pub = verifying_key_to_hex(&ca.verifying_key());
+        ("local-ca".to_string(), ca_pub, ca)
     }
 
-    fn valid_cert(node_id: &str, serial: &str) -> NodeCertificate {
-        NodeCertificate {
+    fn make_cert(
+        ca: &ed25519_dalek::SigningKey,
+        ca_id: &str,
+        node_id: &str,
+        serial: &str,
+        node_pub: &str,
+        nbf: u64,
+        exp: u64,
+    ) -> NodeCertificate {
+        let mut cert = NodeCertificate {
             node_id: node_id.to_string(),
-            issuer_ca_id: trusted_ca().to_string(),
+            issuer_ca_id: ca_id.to_string(),
             serial: serial.to_string(),
-            not_before: 100,
-            not_after: 200,
-            ca_signature: format!("CA-SIG:{}:{}:test", trusted_ca(), node_id),
-        }
+            not_before: nbf,
+            not_after: exp,
+            node_public_key: node_pub.to_string(),
+            ca_signature: String::new(),
+        };
+        cert.ca_signature = sign_payload_hex(ca, &cert.payload_bytes());
+        cert
     }
 
-    fn validator_identity() -> NodeIdentity {
+    fn validator_identity(ca: &ed25519_dalek::SigningKey, ca_id: &str) -> NodeIdentity {
+        let node = generate_signing_key().unwrap();
+        let node_pub = verifying_key_to_hex(&node.verifying_key());
+        let cert = make_cert(ca, ca_id, "node-1", "serial-1", &node_pub, 100, 200);
         NodeIdentity {
-            node_id: "node-1".to_string(),
+            node_id: "node-1".into(),
             role: NodeRole::AuthorizedValidator,
-            certificate: Some(valid_cert("node-1", "serial-1")),
+            public_key: Some(node_pub),
+            certificate: Some(cert),
         }
     }
 
     #[test]
     fn authorized_validator_with_valid_cert_can_sign() {
-        let identity = validator_identity();
+        let (ca_id, ca_pub, ca) = setup();
+        let identity = validator_identity(&ca, &ca_id);
         let revocations = RevocationList::new();
-        assert!(can_sign_blocks(&identity, trusted_ca(), &revocations, 150).is_ok());
+        assert!(can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 150).is_ok());
     }
 
     #[test]
     fn observer_cannot_sign() {
-        let mut identity = validator_identity();
+        let (ca_id, ca_pub, ca) = setup();
+        let mut identity = validator_identity(&ca, &ca_id);
         identity.role = NodeRole::Observer;
         let revocations = RevocationList::new();
-        let err = can_sign_blocks(&identity, trusted_ca(), &revocations, 150).unwrap_err();
+        let err = can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 150).unwrap_err();
         assert!(matches!(err, AuthorizationError::RoleNotAllowed));
     }
 
     #[test]
     fn revoked_certificate_is_rejected() {
-        let identity = validator_identity();
+        let (ca_id, ca_pub, ca) = setup();
+        let identity = validator_identity(&ca, &ca_id);
         let mut revocations = RevocationList::new();
         revocations.revoke(RevocationRecord {
-            serial: "serial-1".to_string(),
+            serial: "serial-1".into(),
             revoked_at: 120,
-            reason: "compromised".to_string(),
+            reason: "compromised".into(),
         });
-        let err = can_sign_blocks(&identity, trusted_ca(), &revocations, 150).unwrap_err();
+        let err = can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 150).unwrap_err();
         assert!(matches!(err, AuthorizationError::CertificateRevoked { .. }));
     }
 
     #[test]
     fn expired_certificate_is_rejected() {
-        let identity = validator_identity();
+        let (ca_id, ca_pub, ca) = setup();
+        let identity = validator_identity(&ca, &ca_id);
         let revocations = RevocationList::new();
-        let err = can_sign_blocks(&identity, trusted_ca(), &revocations, 201).unwrap_err();
+        let err = can_sign_blocks(&identity, &ca_id, &ca_pub, &revocations, 201).unwrap_err();
         assert!(matches!(err, AuthorizationError::CertificateExpired));
     }
 
     #[test]
     fn untrusted_issuer_is_rejected() {
-        let mut identity = validator_identity();
+        let (ca_id, ca_pub, ca) = setup();
+        let mut identity = validator_identity(&ca, &ca_id);
         if let Some(cert) = identity.certificate.as_mut() {
-            cert.issuer_ca_id = "other-ca".to_string();
-            cert.ca_signature = "CA-SIG:other-ca:node-1:test".to_string();
+            cert.issuer_ca_id = "other-ca".into();
         }
-        let revocations = RevocationList::new();
-        let err = can_sign_blocks(&identity, trusted_ca(), &revocations, 150).unwrap_err();
+        let err =
+            can_sign_blocks(&identity, &ca_id, &ca_pub, &RevocationList::new(), 150).unwrap_err();
         assert!(matches!(err, AuthorizationError::UntrustedIssuer { .. }));
+    }
+
+    #[test]
+    fn tampered_ca_signature_is_rejected() {
+        let (ca_id, ca_pub, ca) = setup();
+        let mut identity = validator_identity(&ca, &ca_id);
+        if let Some(cert) = identity.certificate.as_mut() {
+            cert.ca_signature = "00".repeat(64);
+        }
+        let err =
+            can_sign_blocks(&identity, &ca_id, &ca_pub, &RevocationList::new(), 150).unwrap_err();
+        assert!(matches!(
+            err,
+            AuthorizationError::InvalidCertificateSignature(_)
+        ));
     }
 }
