@@ -1,5 +1,9 @@
-﻿use crate::auth::{NodeCertificate, NodeRole};
-use crate::crypto::{canonical_payload, sha256_hex};
+use crate::auth::{NodeCertificate, NodeRole};
+use crate::crypto::{
+    canonical_payload, sha256_hex, sign_payload_hex, verify_payload_hex, verifying_key_from_hex,
+    verifying_key_to_hex,
+};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 
@@ -19,7 +23,7 @@ pub struct Transaction {
     /// Amount in smallest units.
     pub amount: u64,
     pub nonce: u64,
-    /// Placeholder signature field (not cryptographically verified yet).
+    /// Ed25519 signature by the key identified by `from`.
     pub signature: String,
 }
 
@@ -40,6 +44,33 @@ impl Transaction {
             nonce,
             signature: signature.into(),
         }
+    }
+
+    pub fn payload_for_signing(&self) -> Vec<u8> {
+        canonical_payload(
+            b"creamchain/transaction-signing/v1",
+            &[
+                self.id.as_bytes().to_vec(),
+                self.from.as_bytes().to_vec(),
+                self.to.as_bytes().to_vec(),
+                self.amount.to_be_bytes().to_vec(),
+                self.nonce.to_be_bytes().to_vec(),
+            ],
+        )
+    }
+
+    pub fn sign(&mut self, signing_key: &SigningKey) {
+        self.from = verifying_key_to_hex(&signing_key.verifying_key());
+        self.signature = sign_payload_hex(signing_key, &self.payload_for_signing());
+    }
+
+    pub fn verify_signature(&self) -> Result<(), String> {
+        let public_key = verifying_key_from_hex(&self.from).map_err(|error| error.to_string())?;
+        if verifying_key_to_hex(&public_key) != self.from {
+            return Err("sender public key must use canonical lowercase hex".into());
+        }
+        verify_payload_hex(&self.from, &self.payload_for_signing(), &self.signature)
+            .map_err(|error| error.to_string())
     }
 
     pub fn payload_for_hash(&self) -> Vec<u8> {
@@ -160,6 +191,7 @@ pub enum ChainError {
     InvalidBlockSignature { index: u64, reason: String },
     InvalidManifest(String),
     MissingProposerCertificate { index: u64 },
+    InvalidTransactionSignature { id: String, reason: String },
 }
 
 impl Display for ChainError {
@@ -187,6 +219,9 @@ impl Display for ChainError {
             Self::MissingProposerCertificate { index } => {
                 write!(f, "missing proposer certificate at block {index}")
             }
+            Self::InvalidTransactionSignature { id, reason } => {
+                write!(f, "invalid transaction signature for '{id}': {reason}")
+            }
         }
     }
 }
@@ -208,9 +243,38 @@ mod tests {
     }
 
     #[test]
+    fn signed_transaction_verifies_and_tampering_is_detected() {
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx1", "", "recipient", 10, 1, "");
+        tx.sign(&signer);
+        assert!(tx.verify_signature().is_ok());
+
+        tx.amount += 1;
+        assert!(tx.verify_signature().is_err());
+
+        tx.amount -= 1;
+        let other_signer = crate::crypto::generate_signing_key().unwrap();
+        tx.from = verifying_key_to_hex(&other_signer.verifying_key());
+        assert!(tx.verify_signature().is_err());
+    }
+
+    #[test]
+    fn transaction_hash_commits_to_signature() {
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx1", "", "recipient", 10, 1, "");
+        tx.sign(&signer);
+        let hash_before = tx.payload_for_hash();
+        tx.signature = "00".repeat(64);
+        assert_ne!(hash_before, tx.payload_for_hash());
+    }
+
+    #[test]
     fn tx_root_changes_when_transactions_change() {
-        let tx1 = Transaction::new("t1", "alice", "bob", 10, 1, "sig");
-        let tx2 = Transaction::new("t2", "alice", "carol", 5, 2, "sig");
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx1 = Transaction::new("t1", "", "bob", 10, 1, "");
+        tx1.sign(&signer);
+        let mut tx2 = Transaction::new("t2", "", "carol", 5, 2, "");
+        tx2.sign(&signer);
         let root_a = Block::calculate_tx_root(&[tx1.clone(), tx2.clone()]);
         let root_b = Block::calculate_tx_root(&[tx1, tx2]);
         let root_c = Block::calculate_tx_root(&[]);

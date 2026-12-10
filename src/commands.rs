@@ -171,13 +171,6 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
             "id/from/to must not be empty".to_string(),
         ));
     }
-    let mut state = storage::load_state(data_dir)?;
-    if state.mempool.iter().any(|tx| tx.id == args.id) {
-        return Err(CommandError::InvalidInput(format!(
-            "transaction '{}' already exists in mempool",
-            args.id
-        )));
-    }
     let tx = Transaction::new(
         args.id.clone(),
         args.from,
@@ -186,6 +179,16 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
         args.nonce,
         args.signature,
     );
+    tx.verify_signature().map_err(|error| {
+        CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
+    })?;
+    let mut state = storage::load_state(data_dir)?;
+    if state.mempool.iter().any(|existing| existing.id == tx.id) {
+        return Err(CommandError::InvalidInput(format!(
+            "transaction '{}' already exists in mempool",
+            tx.id
+        )));
+    }
     state.mempool.push(tx.clone());
     storage::save_state(data_dir, &state)?;
     let mut msg = format!(
@@ -386,15 +389,18 @@ mod tests {
     fn submit_and_propose_block() {
         let dir = temp_dir("propose");
         init_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx1", "", "bob", 10, 1, "");
+        tx.sign(&signer);
         cmd_submit_tx(
             &dir,
             SubmitTxArgs {
-                id: "tx1".into(),
-                from: "alice".into(),
-                to: "bob".into(),
-                amount: 10,
-                nonce: 1,
-                signature: "sig".into(),
+                id: tx.id,
+                from: tx.from,
+                to: tx.to,
+                amount: tx.amount,
+                nonce: tx.nonce,
+                signature: tx.signature,
                 broadcast: false,
             },
         )
@@ -404,6 +410,33 @@ mod tests {
         let status = cmd_status(&dir).unwrap();
         assert!(status.contains("Height: 1"));
         assert!(status.contains("Mempool: 0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn submit_rejects_invalid_signature() {
+        let dir = temp_dir("invalid_signature");
+        init_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx-invalid", "", "bob", 10, 1, "");
+        tx.sign(&signer);
+        tx.amount += 1;
+        let error = cmd_submit_tx(
+            &dir,
+            SubmitTxArgs {
+                id: tx.id,
+                from: tx.from,
+                to: tx.to,
+                amount: tx.amount,
+                nonce: tx.nonce,
+                signature: tx.signature,
+                broadcast: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid transaction signature"));
+        let state = storage::load_state(&dir).unwrap();
+        assert!(state.mempool.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -440,28 +473,33 @@ mod tests {
     fn duplicate_tx_rejected() {
         let dir = temp_dir("dup");
         init_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx1", "", "b", 1, 1, "");
+        tx.sign(&signer);
         cmd_submit_tx(
             &dir,
             SubmitTxArgs {
-                id: "tx1".into(),
-                from: "a".into(),
-                to: "b".into(),
-                amount: 1,
-                nonce: 1,
-                signature: "s".into(),
+                id: tx.id.clone(),
+                from: tx.from.clone(),
+                to: tx.to.clone(),
+                amount: tx.amount,
+                nonce: tx.nonce,
+                signature: tx.signature.clone(),
                 broadcast: false,
             },
         )
         .unwrap();
+        let mut tx_second = Transaction::new("tx1", tx.from.clone(), "b", 1, 2, "");
+        tx_second.sign(&signer);
         let err = cmd_submit_tx(
             &dir,
             SubmitTxArgs {
-                id: "tx1".into(),
-                from: "a".into(),
-                to: "b".into(),
-                amount: 1,
-                nonce: 2,
-                signature: "s".into(),
+                id: tx_second.id,
+                from: tx_second.from,
+                to: tx_second.to,
+                amount: tx_second.amount,
+                nonce: tx_second.nonce,
+                signature: tx_second.signature,
                 broadcast: false,
             },
         )

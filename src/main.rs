@@ -57,6 +57,7 @@ enum Commands {
     SubmitTx {
         #[arg(long)]
         id: String,
+        /// Sender Ed25519 public key, hex-encoded
         #[arg(long)]
         from: String,
         #[arg(long)]
@@ -65,7 +66,8 @@ enum Commands {
         amount: u64,
         #[arg(long, default_value_t = 0)]
         nonce: u64,
-        #[arg(long, default_value = "")]
+        /// Ed25519 signature over the canonical transaction payload, hex-encoded
+        #[arg(long)]
         signature: String,
         /// Broadcast tx to configured peers after local accept
         #[arg(long, default_value_t = false)]

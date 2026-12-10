@@ -41,9 +41,10 @@ docker compose exec node2 creamchain-cli --data-dir /data status
 docker compose exec node3 creamchain-cli --data-dir /data status
 ```
 
-Submit tx to node1 and broadcast to configured peers:
+Submit tx to node1 and broadcast to configured peers. Provide the sender's Ed25519 public key in hex and a signature over the canonical transaction payload:
 ```powershell
-docker compose exec node1 creamchain-cli --data-dir /data submit-tx --id tx1 --from alice --to bob --amount 10 --nonce 1 --signature demo --broadcast
+# No transaction signing CLI is provided yet. Create the sender key/signature with a trusted offline tool.
+docker compose exec node1 creamchain-cli --data-dir /data submit-tx --id tx1 --from "<sender-public-key-hex>" --to "<recipient-id>" --amount 10 --nonce 1 --signature "<signature-hex>" --broadcast
 ```
 
 Propose block on node1 and broadcast:

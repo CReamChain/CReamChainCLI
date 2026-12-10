@@ -3,8 +3,9 @@ use crate::commands::CommandError;
 use crate::model::{Block, Transaction};
 use crate::storage::{self, NodeState};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -14,11 +15,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
 const MAX_BLOCK_TRANSACTIONS: usize = 10_000;
 const MAX_CHAIN_BLOCKS: usize = 100_000;
-const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
+use crate::storage::MAX_MEMPOOL_TRANSACTIONS;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_WORKERS: usize = 8;
 const CLIENT_QUEUE_CAPACITY: usize = 32;
 const MAX_ACTIVE_CLIENTS: usize = CLIENT_WORKERS + CLIENT_QUEUE_CAPACITY;
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+const CONNECTIONS_PER_WINDOW: u32 = 60;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -139,6 +144,45 @@ fn validate_network_limits(state: &NodeState) -> Result<(), CommandError> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct ConnectionRateLimiter {
+    clients: HashMap<IpAddr, (u32, std::time::Instant)>,
+    last_cleanup: std::time::Instant,
+}
+
+impl ConnectionRateLimiter {
+    fn new() -> Self {
+        Self {
+            clients: HashMap::new(),
+            last_cleanup: std::time::Instant::now(),
+        }
+    }
+
+    fn allow(&mut self, ip: IpAddr, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.last_cleanup) >= RATE_LIMIT_CLEANUP_INTERVAL {
+            self.clients.retain(|_, (_, window_start)| {
+                now.saturating_duration_since(*window_start) < RATE_LIMIT_WINDOW
+            });
+            self.last_cleanup = now;
+        }
+        if !self.clients.contains_key(&ip) {
+            if self.clients.len() >= MAX_RATE_LIMIT_ENTRIES {
+                return false;
+            }
+            self.clients.insert(ip, (0, now));
+        }
+        let entry = self.clients.get_mut(&ip).expect("entry exists");
+        if now.duration_since(entry.1) >= RATE_LIMIT_WINDOW {
+            *entry = (0, now);
+        }
+        if entry.0 >= CONNECTIONS_PER_WINDOW {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+}
+
 type ClientJob = (PathBuf, TcpStream, SyncSender<()>);
 
 fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
@@ -175,6 +219,7 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
         .map_err(|e| CommandError::InvalidInput(format!("bind {listen}: {e}")))?;
     let (sender, receiver) = mpsc::sync_channel(CLIENT_QUEUE_CAPACITY);
     let (slots, available_slots) = mpsc::sync_channel(MAX_ACTIVE_CLIENTS);
+    let mut rate_limiter = ConnectionRateLimiter::new();
     for _ in 0..MAX_ACTIVE_CLIENTS {
         slots
             .send(())
@@ -185,8 +230,21 @@ pub fn serve(data_dir: &Path, listen: &str) -> Result<String, CommandError> {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if available_slots.recv().is_err() {
-                    break;
+                let ip = match stream.peer_addr() {
+                    Ok(address) => address.ip(),
+                    Err(error) => {
+                        eprintln!("peer address error: {error}");
+                        continue;
+                    }
+                };
+                if available_slots.try_recv().is_err() {
+                    eprintln!("active client limit reached; connection dropped");
+                    continue;
+                }
+                if !rate_limiter.allow(ip, std::time::Instant::now()) {
+                    let _ = slots.try_send(());
+                    eprintln!("connection rate limit exceeded for {ip}");
+                    continue;
                 }
                 let slot_returner = slots.clone();
                 if let Err(error) = sender.send((data_dir.to_path_buf(), stream, slot_returner)) {
@@ -299,6 +357,9 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
             "id/from/to must not be empty".into(),
         ));
     }
+    tx.verify_signature().map_err(|error| {
+        CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
+    })?;
     let mut state = storage::load_state(data_dir)?;
     validate_network_limits(&state)?;
     if state.mempool.len() >= MAX_MEMPOOL_TRANSACTIONS {
@@ -306,11 +367,17 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
             "mempool transaction limit reached".into(),
         ));
     }
-    if state.mempool.iter().any(|t| t.id == tx.id) {
-        return Ok(format!(
-            "Transaction '{}' already in mempool (idempotent)",
+    if let Some(existing) = state.mempool.iter().find(|existing| existing.id == tx.id) {
+        if existing == &tx {
+            return Ok(format!(
+                "Transaction '{}' already in mempool (idempotent)",
+                tx.id
+            ));
+        }
+        return Err(CommandError::InvalidInput(format!(
+            "transaction id '{}' already exists with different contents",
             tx.id
-        ));
+        )));
     }
     let id = tx.id.clone();
     state.mempool.push(tx);
@@ -614,6 +681,32 @@ mod tests {
     }
 
     #[test]
+    fn rate_limiter_allows_configured_burst_then_denies_until_window_reset() {
+        let mut limiter = ConnectionRateLimiter::new();
+        let ip = "127.0.0.1".parse().unwrap();
+        let start = std::time::Instant::now();
+        limiter.last_cleanup = start;
+        for second in 0..CONNECTIONS_PER_WINDOW {
+            assert!(limiter.allow(ip, start + Duration::from_secs(second as u64)));
+        }
+        assert!(!limiter.allow(ip, start + Duration::from_secs(59)));
+        assert!(limiter.allow(ip, start + RATE_LIMIT_WINDOW));
+    }
+
+    #[test]
+    fn rate_limiter_bounds_client_table() {
+        let mut limiter = ConnectionRateLimiter::new();
+        let start = std::time::Instant::now();
+        limiter.last_cleanup = start;
+        for index in 0..MAX_RATE_LIMIT_ENTRIES {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(index as u32));
+            assert!(limiter.allow(ip, start));
+        }
+        assert!(!limiter.allow("255.255.255.255".parse().unwrap(), start));
+        assert_eq!(limiter.clients.len(), MAX_RATE_LIMIT_ENTRIES);
+    }
+
+    #[test]
     fn slow_client_does_not_block_other_clients() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -675,6 +768,44 @@ mod tests {
     }
 
     #[test]
+    fn submit_tx_duplicate_id_requires_identical_transaction() {
+        let dir = temp_dir("duplicate_tx_id");
+        init_validator(&dir, "node-a", "serial-a");
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx-same", "", "bob", 10, 1, "");
+        tx.sign(&signer);
+        submit_tx_internal(&dir, tx.clone()).unwrap();
+        assert!(
+            submit_tx_internal(&dir, tx.clone())
+                .unwrap()
+                .contains("idempotent")
+        );
+
+        let mut conflicting = Transaction::new("tx-same", tx.from, "mallory", 10, 1, "");
+        conflicting.sign(&signer);
+        let error = submit_tx_internal(&dir, conflicting).unwrap_err();
+        assert!(error.to_string().contains("different contents"));
+        let state = storage::load_state(&dir).unwrap();
+        assert_eq!(state.mempool.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn submit_tx_rejects_invalid_signature() {
+        let dir = temp_dir("invalid_tx_signature");
+        init_validator(&dir, "node-a", "serial-a");
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx-invalid", "", "bob", 10, 1, "");
+        tx.sign(&signer);
+        tx.amount += 1;
+        let error = submit_tx_internal(&dir, tx).unwrap_err();
+        assert!(error.to_string().contains("invalid transaction signature"));
+        let state = storage::load_state(&dir).unwrap();
+        assert!(state.mempool.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn syncs_chain_from_peer() {
         let dir_a = temp_dir("a");
         let dir_b = temp_dir("b");
@@ -682,15 +813,18 @@ mod tests {
         init_validator(&dir_a, "node-a", "s-a");
         init_validator(&dir_b, "node-b", "s-b");
 
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx1", "", "bob", 10, 1, "");
+        tx.sign(&signer);
         commands::cmd_submit_tx(
             &dir_a,
             SubmitTxArgs {
-                id: "tx1".into(),
-                from: "alice".into(),
-                to: "bob".into(),
-                amount: 10,
-                nonce: 1,
-                signature: "sig".into(),
+                id: tx.id,
+                from: tx.from,
+                to: tx.to,
+                amount: tx.amount,
+                nonce: tx.nonce,
+                signature: tx.signature,
                 broadcast: false,
             },
         )

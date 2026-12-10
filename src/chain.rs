@@ -115,6 +115,13 @@ impl Blockchain {
     }
 
     fn validate_block_standalone(&self, block: &Block) -> Result<(), ChainError> {
+        for tx in &block.transactions {
+            tx.verify_signature()
+                .map_err(|reason| ChainError::InvalidTransactionSignature {
+                    id: tx.id.clone(),
+                    reason,
+                })?;
+        }
         if block.proposer_signature.trim().is_empty() {
             return Err(ChainError::MissingProposerSignature {
                 index: block.header.index,
@@ -388,6 +395,43 @@ mod tests {
     }
 
     #[test]
+    fn block_with_invalid_transaction_signature_is_rejected() {
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
+        let tx_signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx-bad", "", "recipient", 10, 1, "");
+        tx.sign(&tx_signer);
+        tx.amount += 1;
+        let header = chain.build_next_block_header(
+            110,
+            &node.node_id,
+            node.public_key.clone().unwrap(),
+            std::slice::from_ref(&tx),
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![tx],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        let error = Blockchain::from_blocks(
+            ca_id,
+            "unused-ca-key",
+            crate::manifest::DEFAULT_NETWORK_ID,
+            crate::manifest::DEFAULT_CHAIN_ID,
+            vec![chain.blocks()[0].clone(), block],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ChainError::InvalidTransactionSignature { .. }
+        ));
+    }
+
+    #[test]
     fn genesis_chain_is_valid() {
         let (ca_id, _ca_pub, ca) = setup_ca();
         let (chain, _, _, _, _) = make_signed_genesis(&ca, &ca_id);
@@ -400,7 +444,9 @@ mod tests {
         let (ca_id, _ca_pub, ca) = setup_ca();
         let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
         let revocations = RevocationList::new();
-        let tx = Transaction::new("tx-1", "alice", "bob", 10, 1, "sig");
+        let mut tx = Transaction::new("tx-1", "", "bob", 10, 1, "");
+        let tx_signer = crate::crypto::generate_signing_key().unwrap();
+        tx.sign(&tx_signer);
         let header = chain.build_next_block_header(
             110,
             &node.node_id,

@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const STATE_FILE_NAME: &str = "state.json";
 pub const CA_KEY_FILE_NAME: &str = "ca.key";
 pub const NODE_KEY_FILE_NAME: &str = "node.key";
+pub const MAX_MEMPOOL_TRANSACTIONS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeState {
@@ -131,6 +132,11 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
     let raw = fs::read_to_string(path)?;
     let state: NodeState = serde_json::from_str(&raw)?;
     let chain = state.blockchain()?;
+    if state.mempool.len() > MAX_MEMPOOL_TRANSACTIONS {
+        return Err(StorageError::InvalidState(
+            "mempool exceeds configured transaction limit".into(),
+        ));
+    }
     state
         .revocations
         .verify(
@@ -143,6 +149,21 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
     chain
         .validate_authorized(&state.revocations, current_unix_time()?)
         .map_err(StorageError::Chain)?;
+    for transaction in &state.mempool {
+        transaction.verify_signature().map_err(|error| {
+            StorageError::InvalidState(format!("invalid transaction signature: {error}"))
+        })?;
+    }
+    let mut transaction_ids = std::collections::BTreeSet::new();
+    if state
+        .mempool
+        .iter()
+        .any(|transaction| !transaction_ids.insert(transaction.id.as_str()))
+    {
+        return Err(StorageError::InvalidState(
+            "duplicate transaction id in mempool".into(),
+        ));
+    }
     Ok(state)
 }
 
@@ -721,6 +742,64 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    fn initialized_validator(dir: &Path) -> NodeState {
+        init_state(
+            dir,
+            InitConfig {
+                trusted_ca_id: "local-ca".into(),
+                trusted_ca_public_key: None,
+                node_id: "node-1".into(),
+                node_certificate: None,
+                revocations: None,
+                role: NodeRole::AuthorizedValidator,
+                cert_serial: "s1".into(),
+                cert_not_before: 0,
+                cert_not_after: u64::MAX,
+                timestamp: 100,
+                provision_local_ca: true,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn load_rejects_invalid_transaction_signature_in_mempool() {
+        let dir = temp_dir("invalid_mempool_signature");
+        let mut state = initialized_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut transaction = Transaction::new("tx-invalid", "", "bob", 10, 1, "");
+        transaction.sign(&signer);
+        transaction.amount += 1;
+        state.mempool.push(transaction);
+        save_state(&dir, &state).unwrap();
+
+        let error = load_state(&dir).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid transaction signature"),
+            "unexpected load error: {error}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_rejects_duplicate_transaction_ids_in_mempool() {
+        let dir = temp_dir("duplicate_mempool_id");
+        let mut state = initialized_validator(&dir);
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut first = Transaction::new("tx-duplicate", "", "bob", 10, 1, "");
+        first.sign(&signer);
+        let mut second = Transaction::new("tx-duplicate", "", "carol", 12, 2, "");
+        second.sign(&signer);
+        state.mempool = vec![first, second];
+        save_state(&dir, &state).unwrap();
+
+        let error = load_state(&dir).unwrap_err();
+        assert!(error.to_string().contains("duplicate transaction id"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn state_with_mempool_roundtrips() {
         let dir = temp_dir("mempool");
@@ -743,9 +822,10 @@ mod tests {
             },
         )
         .unwrap();
-        state
-            .mempool
-            .push(Transaction::new("tx1", "a", "b", 10, 1, "sig"));
+        let signer = crate::crypto::generate_signing_key().unwrap();
+        let mut tx = Transaction::new("tx1", "", "b", 10, 1, "");
+        tx.sign(&signer);
+        state.mempool.push(tx);
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir).unwrap();
         assert_eq!(loaded.mempool.len(), 1);
