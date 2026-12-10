@@ -152,7 +152,11 @@ impl RevocationList {
         if self.issuer_ca_id != trusted_ca_id {
             return Err("revocation list issuer mismatch".into());
         }
-        if self.records.iter().any(|(key, record)| key != &record.serial) {
+        if self
+            .records
+            .iter()
+            .any(|(key, record)| key != &record.serial)
+        {
             return Err("revocation list record key does not match signed serial".into());
         }
         verify_payload_hex(

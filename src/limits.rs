@@ -9,6 +9,8 @@ pub const MAX_CHAIN_BLOCKS: usize = 100_000;
 pub const MAX_CHAIN_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STATE_FILE_BYTES: usize = 80 * 1024 * 1024;
 pub const MAX_BLOCKS_PER_CHAIN_PAGE: usize = 64;
+/// Maximum tolerated future skew for a newly admitted block timestamp.
+pub const MAX_BLOCK_TIMESTAMP_FUTURE_SKEW: u64 = 30;
 
 pub fn transaction_size(transaction: &Transaction) -> Result<usize, String> {
     let size = transaction

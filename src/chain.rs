@@ -255,6 +255,12 @@ impl Blockchain {
                 reason: "block timestamp is outside proposer certificate validity".to_string(),
             });
         }
+        if block.header.timestamp > now.saturating_add(limits::MAX_BLOCK_TIMESTAMP_FUTURE_SKEW) {
+            return Err(ChainError::UnauthorizedProposer {
+                node_id: proposer.node_id.clone(),
+                reason: "block timestamp is too far in the future".to_string(),
+            });
+        }
         if cert.node_public_key != block.header.proposer_public_key {
             return Err(ChainError::UnauthorizedProposer {
                 node_id: proposer.node_id.clone(),
@@ -474,6 +480,31 @@ mod tests {
         );
         chain.append_block(block, &node, &revocations, 150).unwrap();
         assert_eq!(chain.height(), 1);
+    }
+
+    #[test]
+    fn future_block_timestamp_beyond_skew_is_rejected_on_admission() {
+        let (ca_id, _ca_pub, ca) = setup_ca();
+        let (mut chain, node, node_sk, _, _) = make_signed_genesis(&ca, &ca_id);
+        let header = chain.build_next_block_header(
+            181,
+            node.node_id.clone(),
+            node.public_key.clone().unwrap(),
+            &[],
+            0,
+        );
+        let signature = sign_header(&node_sk, &header);
+        let block = Block::new_signed_with_proposer(
+            header,
+            vec![],
+            signature,
+            node.role,
+            node.certificate.clone(),
+        );
+        let error = chain
+            .append_block(block, &node, &RevocationList::new(), 150)
+            .unwrap_err();
+        assert!(error.to_string().contains("too far in the future"));
     }
 
     #[test]
