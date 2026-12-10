@@ -1,0 +1,346 @@
+use super::*;
+use std::fs;
+use std::process::Command;
+
+struct Fixtures(PathBuf);
+
+impl Fixtures {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("creamchain-mtls-{}-{nonce}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn openssl(&self, args: &[&str]) {
+        let executable =
+            std::env::var_os("CREAMCHAIN_TEST_OPENSSL").unwrap_or_else(|| "openssl".into());
+        let result = Command::new(executable)
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .expect("OpenSSL is required for this test; set CREAMCHAIN_TEST_OPENSSL if needed");
+        assert!(
+            result.status.success(),
+            "openssl {}: {}",
+            args[0],
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    fn issue(&self, name: &str, usage: &str, serial: &str) {
+        let extensions = format!("{name}.ext");
+        fs::write(self.0.join(&extensions), format!("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={usage}\nsubjectAltName=DNS:{name}.test\n")).unwrap();
+        let key = format!("{name}.key");
+        let csr = format!("{name}.csr");
+        self.openssl(&[
+            "req",
+            "-new",
+            "-newkey",
+            "ed25519",
+            "-noenc",
+            "-subj",
+            &format!("/CN={name}.test"),
+            "-keyout",
+            &key,
+            "-out",
+            &csr,
+        ]);
+        self.openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &csr,
+            "-CA",
+            "trusted.pem",
+            "-CAkey",
+            "trusted.key",
+            "-set_serial",
+            serial,
+            "-days",
+            "1",
+            "-extfile",
+            &extensions,
+            "-out",
+            &format!("{name}.pem"),
+        ]);
+    }
+
+    fn root(&self, name: &str) {
+        self.openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ed25519",
+            "-noenc",
+            "-subj",
+            &format!("/CN=creamchain-{name}-test"),
+            "-days",
+            "1",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout",
+            &format!("{name}.key"),
+            "-out",
+            &format!("{name}.pem"),
+        ]);
+    }
+}
+
+impl Drop for Fixtures {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn with_server<T>(
+    config: &Arc<rustls::ServerConfig>,
+    client: impl FnOnce(&str) -> T,
+) -> (T, Result<(), CommandError>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = Arc::clone(config);
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        handle_client_transport(Path::new("unused"), socket, Some(config))
+    });
+    let result = client(&addr);
+    (result, server.join().unwrap())
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn mtls_loopback_accepts_trusted_peer_and_rejects_bad_credentials() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.root("foreign");
+    fixtures.issue("server", "serverAuth", "1");
+    fixtures.issue("client", "clientAuth", "2");
+    let file = |name| fixtures.0.join(name);
+    let server = tls::server_config(
+        &file("trusted.pem"),
+        &file("server.pem"),
+        &file("server.key"),
+    )
+    .unwrap();
+    let client = |ca| {
+        PeerTransport::MutualTls(
+            tls::client_config(&file(ca), &file("client.pem"), &file("client.key")).unwrap(),
+        )
+    };
+    let trusted = client("trusted.pem");
+
+    fn ping(
+        addr: &str,
+        transport: &PeerTransport,
+        name: &str,
+    ) -> Result<NetResponse, CommandError> {
+        send_request(addr, &NetRequest::Ping, transport, Some(name))
+    }
+    let (result, server_result) = with_server(&server, |addr| ping(addr, &trusted, "server.test"));
+    assert!(matches!(result.unwrap(), NetResponse::Pong));
+    server_result.unwrap();
+
+    for (transport, name, expected) in [
+        (&trusted, "wrong.test", "certificate not valid for name"),
+        (&client("foreign.pem"), "server.test", "UnknownIssuer"),
+    ] {
+        let (result, server_result) = with_server(&server, |addr| ping(addr, transport, name));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(
+            server_result
+                .unwrap_err()
+                .to_string()
+                .contains("TLS handshake")
+        );
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    let mut pem = std::io::BufReader::new(fs::File::open(file("trusted.pem")).unwrap());
+    for certificate in rustls_pemfile::certs(&mut pem) {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let no_certificate = PeerTransport::MutualTls(Arc::new(
+        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let (result, server_result) =
+        with_server(&server, |addr| ping(addr, &no_certificate, "server.test"));
+    assert!(result.is_err());
+    let error = server_result.unwrap_err().to_string();
+    assert!(error.contains("peer sent no certificates"), "{error}");
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn mtls_ca_refresh_persists_signed_list_and_fails_closed() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.issue("server", "serverAuth", "1");
+    fixtures.issue("client", "clientAuth", "2");
+    let file = |name| fixtures.0.join(name);
+    let server_config = tls::server_config(
+        &file("trusted.pem"),
+        &file("server.pem"),
+        &file("server.key"),
+    )
+    .unwrap();
+    let client_config = tls::client_config(
+        &file("trusted.pem"),
+        &file("client.pem"),
+        &file("client.key"),
+    )
+    .unwrap();
+    let source = file("source");
+    let target = file("target");
+    tests::seed_shared_ca(&source, &target);
+    tests::init_validator(&target, "target", "target-cert");
+    let before = storage::load_state(&target).unwrap();
+    let key = crate::crypto::signing_key_from_hex(
+        &fs::read_to_string(storage::ca_key_path(&source)).unwrap(),
+    )
+    .unwrap();
+    let mut revocations = before.revocations.clone();
+    revocations
+        .revoke(crate::RevocationRecord {
+            serial: "other-cert".into(),
+            revoked_at: 150,
+            effective_at_height: 2,
+            reason: "test".into(),
+        })
+        .unwrap();
+    let manifest = &before.manifest;
+    revocations.sign(
+        &manifest.trusted_ca_id,
+        &manifest.network_id,
+        &manifest.chain_id,
+        &key,
+    );
+
+    let response = serialize_json_line(
+        &CaResponse::Revocations {
+            revocations: revocations.clone(),
+        },
+        "CA response",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        for authorized in [false, true] {
+            let (socket, _) = listener.accept().unwrap();
+            let result = handle_ca_client(
+                socket,
+                Arc::clone(&server_config),
+                &response,
+                Instant::now() + NETWORK_TIMEOUT,
+            );
+            assert_eq!(result.is_ok(), authorized, "{result:?}");
+        }
+    });
+    let path = storage::state_path(&target);
+    let initial_bytes = fs::read(&path).unwrap();
+    let refresh = |name| {
+        crate::commands::cmd_refresh_revocations(
+            &target,
+            &address,
+            Arc::clone(&client_config),
+            Some(name),
+        )
+    };
+    assert!(refresh("wrong.test").is_err());
+    assert_eq!(fs::read(&path).unwrap(), initial_bytes);
+    assert!(refresh("server.test").unwrap().contains("sequence 1"));
+    server.join().unwrap();
+    let mut expected = before;
+    expected.revocations = revocations;
+    assert_eq!(storage::load_state(&target).unwrap(), expected);
+    let updated_bytes = fs::read(&path).unwrap();
+    assert!(refresh("server.test").is_err());
+    assert_eq!(fs::read(&path).unwrap(), updated_bytes);
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn mtls_sync_persists_multipage_chain() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.issue("server", "serverAuth", "1");
+    fixtures.issue("client", "clientAuth", "2");
+    let file = |name| fixtures.0.join(name);
+    let server_config = tls::server_config(
+        &file("trusted.pem"),
+        &file("server.pem"),
+        &file("server.key"),
+    )
+    .unwrap();
+    let transport = PeerTransport::MutualTls(
+        tls::client_config(
+            &file("trusted.pem"),
+            &file("client.pem"),
+            &file("client.key"),
+        )
+        .unwrap(),
+    );
+
+    let source = file("source");
+    let target = file("target");
+    tests::seed_shared_ca(&source, &target);
+    tests::init_validator(&source, "source", "source-cert");
+    tests::init_validator(&target, "target", "target-cert");
+    let signer = crate::crypto::generate_signing_key().unwrap();
+    let recipient = "a".repeat(60_000);
+    for height in 1..=3 {
+        for item in 0..6 {
+            let mut tx =
+                Transaction::new(format!("tx-{height}-{item}"), "", &recipient, 1, item, "");
+            tx.sign(&signer);
+            submit_tx_internal(&source, tx).unwrap();
+        }
+        crate::commands::cmd_propose_block(&source, 150 + height, 0, false, None).unwrap();
+    }
+    let expected = storage::load_state(&source).unwrap();
+    let before = storage::load_state(&target).unwrap();
+    assert_eq!(before.chain.len(), 1);
+    assert_eq!(expected.chain.len(), 4);
+    assert!(limits::chain_size(&expected.chain).unwrap() > MAX_JSON_LINE_BYTES);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let deadline = Instant::now() + NETWORK_TIMEOUT;
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for a sync page"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            handle_client_transport(&source, socket, Some(Arc::clone(&server_config))).unwrap();
+        }
+    });
+    let result = cmd_sync(&target, &address, &transport, Some("server.test"));
+    server.join().unwrap();
+    assert!(result.unwrap().contains("New height: 3"));
+    let after = storage::load_state(&target).unwrap();
+    assert_eq!(after.chain, expected.chain);
+    assert_eq!(after.revocations, expected.revocations);
+    assert_eq!(after.node, before.node);
+}

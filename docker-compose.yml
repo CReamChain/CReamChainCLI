@@ -1,0 +1,104 @@
+﻿name: creamchain-localnet
+
+services:
+  node1:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: creamchain-node1
+    environment:
+      NODE_ID: node-1
+      NODE_IDENTITY_FILE: /provisioning/node-1/node-identity.txt
+      ROLE: validator
+      LISTEN_ADDR: 0.0.0.0:7001
+      TRUSTED_CA_ID: local-ca
+      NODE_CERTIFICATE_FILE: /provisioning/node-1/node-certificate.json
+      NODE_PRIVATE_KEY_FILE: /provisioning/node-1/node.key
+      NETWORK_ID: creamchain-local
+      CHAIN_ID: creamchain-main
+      TRUSTED_CA_PUBLIC_KEY_FILE: /provisioning/trust/ca.pub
+      REVOCATION_LIST_FILE: /provisioning/trust/revocations.json
+      TLS_CA_FILE: /provisioning/tls/ca.pem
+      TLS_CERT_FILE: /provisioning/tls/node-1/cert.pem
+      TLS_KEY_FILE: /provisioning/tls/node-1/key.pem
+      PEERS: node2:7001,node3:7001
+    volumes:
+      - node1-data:/data
+      - ./provisioning/trust:/provisioning/trust:ro
+      - ./provisioning/node-1:/provisioning/node-1:ro
+      - ./provisioning/tls/ca.pem:/provisioning/tls/ca.pem:ro
+      - ./provisioning/tls/node-1:/provisioning/tls/node-1:ro
+    ports:
+      - "7001:7001"
+    networks: [creamnet]
+
+  node2:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: creamchain-node2
+    environment:
+      NODE_ID: node-2
+      NODE_IDENTITY_FILE: /provisioning/node-2/node-identity.txt
+      ROLE: validator
+      LISTEN_ADDR: 0.0.0.0:7001
+      TRUSTED_CA_ID: local-ca
+      NODE_CERTIFICATE_FILE: /provisioning/node-2/node-certificate.json
+      NODE_PRIVATE_KEY_FILE: /provisioning/node-2/node.key
+      NETWORK_ID: creamchain-local
+      CHAIN_ID: creamchain-main
+      TRUSTED_CA_PUBLIC_KEY_FILE: /provisioning/trust/ca.pub
+      REVOCATION_LIST_FILE: /provisioning/trust/revocations.json
+      TLS_CA_FILE: /provisioning/tls/ca.pem
+      TLS_CERT_FILE: /provisioning/tls/node-2/cert.pem
+      TLS_KEY_FILE: /provisioning/tls/node-2/key.pem
+      PEERS: node1:7001,node3:7001
+      SYNC_PEER: node1:7001
+    volumes:
+      - node2-data:/data
+      - ./provisioning/trust:/provisioning/trust:ro
+      - ./provisioning/node-2:/provisioning/node-2:ro
+      - ./provisioning/tls/ca.pem:/provisioning/tls/ca.pem:ro
+      - ./provisioning/tls/node-2:/provisioning/tls/node-2:ro
+    ports:
+      - "7002:7001"
+    depends_on: [node1]
+    networks: [creamnet]
+
+  node3:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: creamchain-node3
+    environment:
+      NODE_ID: node-3
+      ROLE: observer
+      LISTEN_ADDR: 0.0.0.0:7001
+      TRUSTED_CA_ID: local-ca
+      NETWORK_ID: creamchain-local
+      CHAIN_ID: creamchain-main
+      TLS_CA_FILE: /provisioning/tls/ca.pem
+      TLS_CERT_FILE: /provisioning/tls/node-3/cert.pem
+      TLS_KEY_FILE: /provisioning/tls/node-3/key.pem
+      PEERS: node1:7001,node2:7001
+      SYNC_PEER: node1:7001
+      TRUSTED_CA_PUBLIC_KEY_FILE: /provisioning/trust/ca.pub
+      REVOCATION_LIST_FILE: /provisioning/trust/revocations.json
+    volumes:
+      - node3-data:/data
+      - ./provisioning/trust:/provisioning/trust:ro
+      - ./provisioning/tls/ca.pem:/provisioning/tls/ca.pem:ro
+      - ./provisioning/tls/node-3:/provisioning/tls/node-3:ro
+    ports:
+      - "7003:7001"
+    depends_on: [node1]
+    networks: [creamnet]
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+
+networks:
+  creamnet:
+    driver: bridge
