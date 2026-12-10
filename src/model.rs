@@ -1,20 +1,9 @@
+﻿use crate::crypto::sha256_hex_str;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 
-/// Stable placeholder hash (FNV-1a 64-bit) for early development.
-///
-/// NOTE: This is NOT a cryptographic hash. Replace with a real cryptographic hash
-/// function before any network/protocol release.
-pub fn placeholder_hash_hex(input: &str) -> String {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001B3;
-
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    format!("{hash:016x}")
+pub fn hash_hex(input: &str) -> String {
+    sha256_hex_str(input)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,18 +52,20 @@ pub struct BlockHeader {
     pub timestamp: u64,
     pub tx_root: String,
     pub proposer_node_id: String,
+    pub proposer_public_key: String,
     pub nonce: u64,
 }
 
 impl BlockHeader {
     pub fn payload_for_hash(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             self.index,
             self.prev_hash,
             self.timestamp,
             self.tx_root,
             self.proposer_node_id,
+            self.proposer_public_key,
             self.nonce
         )
     }
@@ -84,29 +75,33 @@ impl BlockHeader {
 pub struct Block {
     pub header: BlockHeader,
     pub transactions: Vec<Transaction>,
-    /// Placeholder block attestation/signature by proposer node.
+    /// Ed25519 signature (hex) by proposer over header payload bytes.
     pub proposer_signature: String,
     pub hash: String,
 }
 
 impl Block {
     pub fn calculate_hash(header: &BlockHeader) -> String {
-        placeholder_hash_hex(&header.payload_for_hash())
+        hash_hex(&header.payload_for_hash())
     }
 
     pub fn calculate_tx_root(transactions: &[Transaction]) -> String {
         if transactions.is_empty() {
-            return placeholder_hash_hex("EMPTY_TX_ROOT");
+            return hash_hex("EMPTY_TX_ROOT");
         }
         let joined = transactions
             .iter()
             .map(Transaction::payload_for_hash)
             .collect::<Vec<_>>()
             .join(";");
-        placeholder_hash_hex(&joined)
+        hash_hex(&joined)
     }
 
-    pub fn new(
+    pub fn signing_payload(header: &BlockHeader) -> Vec<u8> {
+        header.payload_for_hash().into_bytes()
+    }
+
+    pub fn new_signed(
         header: BlockHeader,
         transactions: Vec<Transaction>,
         proposer_signature: impl Into<String>,
@@ -132,6 +127,7 @@ pub enum ChainError {
     InvalidTxRoot { index: u64 },
     UnauthorizedProposer { node_id: String, reason: String },
     MissingProposerSignature { index: u64 },
+    InvalidBlockSignature { index: u64, reason: String },
 }
 
 impl Display for ChainError {
@@ -152,6 +148,9 @@ impl Display for ChainError {
             Self::MissingProposerSignature { index } => {
                 write!(f, "missing proposer signature at block {index}")
             }
+            Self::InvalidBlockSignature { index, reason } => {
+                write!(f, "invalid block signature at block {index}: {reason}")
+            }
         }
     }
 }
@@ -163,13 +162,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placeholder_hash_is_deterministic() {
-        let a = placeholder_hash_hex("hello");
-        let b = placeholder_hash_hex("hello");
-        let c = placeholder_hash_hex("hello2");
+    fn hash_is_deterministic() {
+        let a = hash_hex("hello");
+        let b = hash_hex("hello");
+        let c = hash_hex("hello2");
         assert_eq!(a, b);
         assert_ne!(a, c);
-        assert_eq!(a.len(), 16);
+        assert_eq!(a.len(), 64);
     }
 
     #[test]

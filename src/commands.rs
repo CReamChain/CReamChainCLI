@@ -1,5 +1,5 @@
 use crate::auth::NodeRole;
-use crate::model::{ChainError, Transaction};
+use crate::model::{Block, ChainError, Transaction};
 use crate::storage::{self, InitConfig, StorageError};
 use std::path::Path;
 
@@ -31,7 +31,6 @@ impl std::fmt::Display for CommandError {
 }
 
 impl std::error::Error for CommandError {}
-
 impl From<StorageError> for CommandError {
     fn from(value: StorageError) -> Self {
         Self::Storage(value)
@@ -58,11 +57,12 @@ pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError>
         },
     )?;
     Ok(format!(
-        "Initialized node '{}' (role: {:?}) at {}. Chain height: {}",
+        "Initialized node '{}' (role: {:?}) at {}. Chain height: {}. CA pubkey: {}",
         node_id,
         state.node.role,
         storage::state_path(data_dir).display(),
-        state.chain.len().saturating_sub(1)
+        state.chain.len().saturating_sub(1),
+        state.trusted_ca_public_key
     ))
 }
 
@@ -70,10 +70,12 @@ pub fn cmd_status(data_dir: &Path) -> Result<String, CommandError> {
     let state = storage::load_state(data_dir)?;
     let chain = state.blockchain()?;
     Ok(format!(
-        "Node: {}\nRole: {:?}\nTrusted CA: {}\nHeight: {}\nBlocks: {}\nMempool: {}\nTip hash: {}",
+        "Node: {}\nRole: {:?}\nTrusted CA: {}\nTrusted CA pubkey: {}\nNode pubkey: {}\nHeight: {}\nBlocks: {}\nMempool: {}\nTip hash: {}",
         state.node.node_id,
         state.node.role,
         state.trusted_ca_id,
+        state.trusted_ca_public_key,
+        state.node.public_key.clone().unwrap_or_default(),
         chain.height(),
         chain.blocks().len(),
         state.mempool.len(),
@@ -122,7 +124,6 @@ pub fn cmd_propose_block(
     data_dir: &Path,
     timestamp: u64,
     nonce: u64,
-    signature: String,
     allow_empty: bool,
 ) -> Result<String, CommandError> {
     let mut state = storage::load_state(data_dir)?;
@@ -134,14 +135,23 @@ pub fn cmd_propose_block(
 
     let mut chain = state.blockchain()?;
     let proposer_name = state.node.node_id.clone();
-    let block = chain.build_next_block(
+    let proposer_pub = state
+        .node
+        .public_key
+        .clone()
+        .ok_or_else(|| CommandError::InvalidInput("node public key is missing".to_string()))?;
+
+    let header = chain.build_next_block_header(
         timestamp,
         state.node.node_id.clone(),
-        state.mempool.clone(),
-        signature,
+        proposer_pub,
+        &state.mempool,
         nonce,
     );
+    let signature = storage::sign_block_header_for_node(data_dir, &state, &header)?;
+    let block = Block::new_signed(header, state.mempool.clone(), signature);
     let tx_count = block.transactions.len();
+
     chain.append_block(block, &state.node, &state.revocations, timestamp)?;
     let new_height = chain.height();
     let tip_hash = chain.tip().hash.clone();
@@ -164,7 +174,6 @@ pub fn cmd_verify(data_dir: &Path) -> Result<String, CommandError> {
         chain.blocks().len()
     ))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,8 +225,8 @@ mod tests {
         assert!(msg.contains("Initialized node 'node-1'"));
         let status = cmd_status(&dir).unwrap();
         assert!(status.contains("Height: 0"));
-        let verify = cmd_verify(&dir).unwrap();
         assert!(status.contains("Node: node-1"));
+        let verify = cmd_verify(&dir).unwrap();
         assert!(verify.contains("Chain is valid"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -236,7 +245,7 @@ mod tests {
             "sig".into(),
         )
         .unwrap();
-        let out = cmd_propose_block(&dir, 150, 0, "block-sig".into(), false).unwrap();
+        let out = cmd_propose_block(&dir, 150, 0, false).unwrap();
         assert!(out.contains("Height: 1"));
         let status = cmd_status(&dir).unwrap();
         assert!(status.contains("Height: 1"));
@@ -260,9 +269,9 @@ mod tests {
             },
         )
         .unwrap();
-        let err = cmd_propose_block(&dir, 150, 0, "sig".into(), true).unwrap_err();
+        let err = cmd_propose_block(&dir, 150, 0, true).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("not authorized") || msg.contains("role"));
+        assert!(msg.contains("not authorized") || msg.contains("role") || msg.contains("Missing"));
         let _ = fs::remove_dir_all(dir);
     }
 

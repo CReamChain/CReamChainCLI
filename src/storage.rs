@@ -1,15 +1,22 @@
 use crate::auth::{NodeCertificate, NodeIdentity, NodeRole, RevocationList};
 use crate::chain::{Blockchain, make_genesis_block};
+use crate::crypto::{
+    CryptoError, generate_signing_key, sign_payload_hex, signing_key_from_hex, signing_key_to_hex,
+    verifying_key_to_hex,
+};
 use crate::model::{Block, Transaction};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE_NAME: &str = "state.json";
+pub const CA_KEY_FILE_NAME: &str = "ca.key";
+pub const NODE_KEY_FILE_NAME: &str = "node.key";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeState {
     pub trusted_ca_id: String,
+    pub trusted_ca_public_key: String,
     pub node: NodeIdentity,
     pub revocations: RevocationList,
     pub chain: Vec<Block>,
@@ -18,11 +25,16 @@ pub struct NodeState {
 
 impl NodeState {
     pub fn blockchain(&self) -> Result<Blockchain, crate::model::ChainError> {
-        Blockchain::from_blocks(self.trusted_ca_id.clone(), self.chain.clone())
+        Blockchain::from_blocks(
+            self.trusted_ca_id.clone(),
+            self.trusted_ca_public_key.clone(),
+            self.chain.clone(),
+        )
     }
 
     pub fn replace_chain(&mut self, chain: Blockchain) {
         self.trusted_ca_id = chain.trusted_ca_id().to_string();
+        self.trusted_ca_public_key = chain.trusted_ca_public_key().to_string();
         self.chain = chain.into_blocks();
     }
 }
@@ -32,8 +44,11 @@ pub enum StorageError {
     Io(std::io::Error),
     Json(serde_json::Error),
     Chain(crate::model::ChainError),
+    Crypto(CryptoError),
     AlreadyInitialized(PathBuf),
     NotInitialized(PathBuf),
+    MissingKey(PathBuf),
+    InvalidState(String),
 }
 
 impl std::fmt::Display for StorageError {
@@ -42,10 +57,13 @@ impl std::fmt::Display for StorageError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Json(e) => write!(f, "JSON error: {e}"),
             Self::Chain(e) => write!(f, "chain validation error: {e}"),
+            Self::Crypto(e) => write!(f, "crypto error: {e}"),
             Self::AlreadyInitialized(p) => {
                 write!(f, "node state already initialized: {}", p.display())
             }
             Self::NotInitialized(p) => write!(f, "node state not initialized: {}", p.display()),
+            Self::MissingKey(p) => write!(f, "missing key file: {}", p.display()),
+            Self::InvalidState(e) => write!(f, "invalid state: {e}"),
         }
     }
 }
@@ -53,23 +71,34 @@ impl std::fmt::Display for StorageError {
 impl std::error::Error for StorageError {}
 
 impl From<std::io::Error> for StorageError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
+    fn from(v: std::io::Error) -> Self {
+        Self::Io(v)
     }
 }
 impl From<serde_json::Error> for StorageError {
-    fn from(value: serde_json::Error) -> Self {
-        Self::Json(value)
+    fn from(v: serde_json::Error) -> Self {
+        Self::Json(v)
     }
 }
 impl From<crate::model::ChainError> for StorageError {
-    fn from(value: crate::model::ChainError) -> Self {
-        Self::Chain(value)
+    fn from(v: crate::model::ChainError) -> Self {
+        Self::Chain(v)
+    }
+}
+impl From<CryptoError> for StorageError {
+    fn from(v: CryptoError) -> Self {
+        Self::Crypto(v)
     }
 }
 
 pub fn state_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STATE_FILE_NAME)
+}
+pub fn ca_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(CA_KEY_FILE_NAME)
+}
+pub fn node_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(NODE_KEY_FILE_NAME)
 }
 
 pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
@@ -79,17 +108,37 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
     }
     let raw = fs::read_to_string(path)?;
     let state: NodeState = serde_json::from_str(&raw)?;
-    // Validate chain on load.
     let _ = state.blockchain()?;
     Ok(state)
 }
 
 pub fn save_state(data_dir: &Path, state: &NodeState) -> Result<(), StorageError> {
     fs::create_dir_all(data_dir)?;
-    let path = state_path(data_dir);
     let raw = serde_json::to_string_pretty(state)?;
-    fs::write(path, raw)?;
+    fs::write(state_path(data_dir), raw)?;
     Ok(())
+}
+
+fn write_key_file(path: &Path, hex_key: &str) -> Result<(), StorageError> {
+    fs::write(path, hex_key)?;
+    Ok(())
+}
+
+fn read_key_file(path: &Path) -> Result<String, StorageError> {
+    if !path.exists() {
+        return Err(StorageError::MissingKey(path.to_path_buf()));
+    }
+    Ok(fs::read_to_string(path)?.trim().to_string())
+}
+
+pub fn load_node_signing_key(data_dir: &Path) -> Result<ed25519_dalek::SigningKey, StorageError> {
+    let hex_key = read_key_file(&node_key_path(data_dir))?;
+    Ok(signing_key_from_hex(&hex_key)?)
+}
+
+pub fn load_ca_signing_key(data_dir: &Path) -> Result<ed25519_dalek::SigningKey, StorageError> {
+    let hex_key = read_key_file(&ca_key_path(data_dir))?;
+    Ok(signing_key_from_hex(&hex_key)?)
 }
 
 #[derive(Clone)]
@@ -108,33 +157,66 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
     if path.exists() {
         return Err(StorageError::AlreadyInitialized(path));
     }
+    fs::create_dir_all(data_dir)?;
+
+    // Local CA keypair (MVP convenience for local bootstrap; do not commit key files).
+    let ca_signing = generate_signing_key()?;
+    let ca_public_key = verifying_key_to_hex(&ca_signing.verifying_key());
+    write_key_file(&ca_key_path(data_dir), &signing_key_to_hex(&ca_signing))?;
+
+    // Node keypair is always created so the node has a stable identity/public key.
+    let node_signing = generate_signing_key()?;
+    let node_public_key = verifying_key_to_hex(&node_signing.verifying_key());
+    write_key_file(&node_key_path(data_dir), &signing_key_to_hex(&node_signing))?;
 
     let certificate = match config.role {
-        NodeRole::AuthorizedValidator => Some(NodeCertificate {
-            node_id: config.node_id.clone(),
-            issuer_ca_id: config.trusted_ca_id.clone(),
-            serial: config.cert_serial.clone(),
-            not_before: config.cert_not_before,
-            not_after: config.cert_not_after,
-            ca_signature: format!(
-                "CA-SIG:{}:{}:{}",
-                config.trusted_ca_id, config.node_id, config.cert_serial
-            ),
-        }),
+        NodeRole::AuthorizedValidator => {
+            let mut cert = NodeCertificate {
+                node_id: config.node_id.clone(),
+                issuer_ca_id: config.trusted_ca_id.clone(),
+                serial: config.cert_serial.clone(),
+                not_before: config.cert_not_before,
+                not_after: config.cert_not_after,
+                node_public_key: node_public_key.clone(),
+                ca_signature: String::new(),
+            };
+            cert.ca_signature = sign_payload_hex(&ca_signing, &cert.payload_bytes());
+            Some(cert)
+        }
         NodeRole::Observer => None,
     };
 
     let node = NodeIdentity {
         node_id: config.node_id.clone(),
         role: config.role,
+        public_key: Some(node_public_key.clone()),
         certificate,
     };
 
-    let genesis = make_genesis_block(config.timestamp, &config.node_id);
-    let chain = Blockchain::new(config.trusted_ca_id.clone(), genesis)?;
+    let tmp_header = crate::model::BlockHeader {
+        index: 0,
+        prev_hash: "GENESIS".to_string(),
+        timestamp: config.timestamp,
+        tx_root: crate::model::Block::calculate_tx_root(&[]),
+        proposer_node_id: config.node_id.clone(),
+        proposer_public_key: node_public_key.clone(),
+        nonce: 0,
+    };
+    let genesis_sig = sign_payload_hex(
+        &node_signing,
+        &crate::model::Block::signing_payload(&tmp_header),
+    );
+    let genesis = make_genesis_block(
+        config.timestamp,
+        &config.node_id,
+        node_public_key,
+        genesis_sig,
+    );
 
+    let chain = Blockchain::new(config.trusted_ca_id.clone(), ca_public_key.clone(), genesis)?;
     let state = NodeState {
         trusted_ca_id: config.trusted_ca_id,
+        trusted_ca_public_key: ca_public_key,
         node,
         revocations: RevocationList::new(),
         chain: chain.into_blocks(),
@@ -144,6 +226,26 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
     Ok(state)
 }
 
+pub fn sign_block_header_for_node(
+    data_dir: &Path,
+    state: &NodeState,
+    header: &crate::model::BlockHeader,
+) -> Result<String, StorageError> {
+    let node_key = load_node_signing_key(data_dir)?;
+    let derived_pub = verifying_key_to_hex(&node_key.verifying_key());
+    let expected = state.node.public_key.clone().ok_or_else(|| {
+        StorageError::InvalidState("node public key missing for signing".to_string())
+    })?;
+    if derived_pub != expected {
+        return Err(StorageError::InvalidState(
+            "node.key does not match node public key in state".to_string(),
+        ));
+    }
+    Ok(sign_payload_hex(
+        &node_key,
+        &crate::model::Block::signing_payload(header),
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +277,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.chain.len(), 1);
+        assert!(!state.trusted_ca_public_key.is_empty());
+        assert!(state.node.public_key.is_some());
+        assert!(ca_key_path(&dir).exists());
+        assert!(node_key_path(&dir).exists());
         let loaded = load_state(&dir).unwrap();
         assert_eq!(loaded, state);
         let _ = fs::remove_dir_all(dir);
