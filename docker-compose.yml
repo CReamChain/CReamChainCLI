@@ -1,0 +1,73 @@
+﻿name: creamchain-localnet
+
+services:
+  node1:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: creamchain-node1
+    environment:
+      NODE_ID: node-1
+      ROLE: validator
+      LISTEN_ADDR: 0.0.0.0:7001
+      TRUSTED_CA_ID: local-ca
+      CERT_SERIAL: cert-node-1
+      PEERS: node2:7001,node3:7001
+    volumes:
+      - node1-data:/data
+      - shared-ca:/shared-ca
+    ports:
+      - "7001:7001"
+    networks: [creamnet]
+
+  node2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: creamchain-node2
+    environment:
+      NODE_ID: node-2
+      ROLE: validator
+      LISTEN_ADDR: 0.0.0.0:7001
+      TRUSTED_CA_ID: local-ca
+      CERT_SERIAL: cert-node-2
+      PEERS: node1:7001,node3:7001
+      SYNC_PEER: node1:7001
+    volumes:
+      - node2-data:/data
+      - shared-ca:/shared-ca
+    ports:
+      - "7002:7001"
+    depends_on: [node1]
+    networks: [creamnet]
+
+  node3:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: creamchain-node3
+    environment:
+      NODE_ID: node-3
+      ROLE: observer
+      LISTEN_ADDR: 0.0.0.0:7001
+      TRUSTED_CA_ID: local-ca
+      CERT_SERIAL: cert-node-3
+      PEERS: node1:7001,node2:7001
+      SYNC_PEER: node1:7001
+    volumes:
+      - node3-data:/data
+      - shared-ca:/shared-ca
+    ports:
+      - "7003:7001"
+    depends_on: [node1]
+    networks: [creamnet]
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
+  shared-ca:
+
+networks:
+  creamnet:
+    driver: bridge
