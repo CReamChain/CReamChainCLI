@@ -21,7 +21,6 @@ pub enum NetRequest {
         block: Box<Block>,
         proposer_role: NodeRole,
         proposer_cert: NodeCertificate,
-        now: u64,
     },
 }
 
@@ -153,8 +152,7 @@ fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
             block,
             proposer_role,
             proposer_cert,
-            now,
-        } => match push_block_internal(data_dir, *block, proposer_role, proposer_cert, now) {
+        } => match push_block_internal(data_dir, *block, proposer_role, proposer_cert) {
             Ok(msg) => NetResponse::Ok { message: msg },
             Err(e) => NetResponse::Error {
                 message: e.to_string(),
@@ -198,7 +196,6 @@ fn push_block_internal(
     block: Block,
     proposer_role: NodeRole,
     proposer_cert: NodeCertificate,
-    now: u64,
 ) -> Result<String, CommandError> {
     let mut state = storage::load_state(data_dir)?;
     let mut chain = state.blockchain()?;
@@ -234,12 +231,17 @@ fn push_block_internal(
         &state.manifest.trusted_ca_id,
         &state.manifest.trusted_ca_public_key,
         &state.revocations,
-        now,
+        current_unix_time()?,
     )
     .map_err(|e| CommandError::InvalidInput(format!("proposer not authorized: {e}")))?;
 
     // Append performs structural checks + signature verification + proposer/cert consistency.
-    chain.append_block(block.clone(), &proposer, &state.revocations, now)?;
+    chain.append_block(
+        block.clone(),
+        &proposer,
+        &state.revocations,
+        current_unix_time()?,
+    )?;
     state.replace_chain(chain);
 
     let ids: std::collections::BTreeSet<String> =
@@ -348,11 +350,7 @@ pub fn cmd_broadcast_tx(data_dir: &Path, tx: Transaction) -> Result<String, Comm
     ))
 }
 
-pub fn cmd_broadcast_block(
-    data_dir: &Path,
-    block: Block,
-    now: u64,
-) -> Result<String, CommandError> {
+pub fn cmd_broadcast_block(data_dir: &Path, block: Block) -> Result<String, CommandError> {
     let state = storage::load_state(data_dir)?;
     let cert = state.node.certificate.clone().ok_or_else(|| {
         CommandError::InvalidInput("local node has no certificate to broadcast block".into())
@@ -366,7 +364,6 @@ pub fn cmd_broadcast_block(
                 block: Box::new(block.clone()),
                 proposer_role: state.node.role,
                 proposer_cert: cert.clone(),
-                now,
             },
         ) {
             Ok(NetResponse::Ok { .. }) => ok += 1,
@@ -436,6 +433,25 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn push_block_request_does_not_carry_remote_time() {
+        let request = NetRequest::PushBlock {
+            block: Box::new(crate::manifest::NetworkManifest::new("ca", "pub").expected_genesis()),
+            proposer_role: NodeRole::AuthorizedValidator,
+            proposer_cert: NodeCertificate {
+                node_id: "node-1".into(),
+                issuer_ca_id: "ca".into(),
+                serial: "serial-1".into(),
+                not_before: 0,
+                not_after: u64::MAX,
+                node_public_key: "pub".into(),
+                ca_signature: "signature".into(),
+            },
+        };
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert!(!encoded.contains("\\\"now\\\""));
     }
 
     #[test]

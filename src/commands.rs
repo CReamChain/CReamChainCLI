@@ -185,7 +185,7 @@ pub fn cmd_propose_block(
         proposer_name, new_height, tx_count, tip_hash
     );
     if broadcast {
-        let b = crate::network::cmd_broadcast_block(data_dir, block_for_broadcast, timestamp)?;
+        let b = crate::network::cmd_broadcast_block(data_dir, block_for_broadcast)?;
         msg.push_str(&format!("\n{b}"));
     }
     Ok(msg)
