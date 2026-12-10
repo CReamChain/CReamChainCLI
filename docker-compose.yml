@@ -26,7 +26,8 @@ services:
       - node1-data:/data
       - ./provisioning/trust:/provisioning/trust:ro
       - ./provisioning/node-1:/provisioning/node-1:ro
-      - ./provisioning/tls:/provisioning/tls:ro
+      - ./provisioning/tls/ca.pem:/provisioning/tls/ca.pem:ro
+      - ./provisioning/tls/node-1:/provisioning/tls/node-1:ro
     ports:
       - "7001:7001"
     networks: [creamnet]
@@ -57,7 +58,8 @@ services:
       - node2-data:/data
       - ./provisioning/trust:/provisioning/trust:ro
       - ./provisioning/node-2:/provisioning/node-2:ro
-      - ./provisioning/tls:/provisioning/tls:ro
+      - ./provisioning/tls/ca.pem:/provisioning/tls/ca.pem:ro
+      - ./provisioning/tls/node-2:/provisioning/tls/node-2:ro
     ports:
       - "7002:7001"
     depends_on: [node1]
@@ -85,7 +87,8 @@ services:
     volumes:
       - node3-data:/data
       - ./provisioning/trust:/provisioning/trust:ro
-      - ./provisioning/tls:/provisioning/tls:ro
+      - ./provisioning/tls/ca.pem:/provisioning/tls/ca.pem:ro
+      - ./provisioning/tls/node-3:/provisioning/tls/node-3:ro
     ports:
       - "7003:7001"
     depends_on: [node1]

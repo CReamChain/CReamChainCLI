@@ -152,6 +152,9 @@ impl RevocationList {
         if self.issuer_ca_id != trusted_ca_id {
             return Err("revocation list issuer mismatch".into());
         }
+        if self.records.iter().any(|(key, record)| key != &record.serial) {
+            return Err("revocation list record key does not match signed serial".into());
+        }
         verify_payload_hex(
             trusted_ca_public_key,
             &self.payload_bytes(network_id, chain_id),
@@ -388,6 +391,37 @@ mod tests {
         assert!(
             list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn revocation_list_requires_keys_to_match_signed_serials() {
+        let (ca_id, ca_pub, ca) = setup();
+        let mut list = RevocationList::new();
+        list.revoke(RevocationRecord {
+            serial: "serial-1".into(),
+            revoked_at: 120,
+            effective_at_height: 5,
+            reason: "test".into(),
+        })
+        .unwrap();
+        list.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
+        list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+            .unwrap();
+        assert!(!list.is_revoked_at_height("serial-1", 4));
+        assert!(list.is_revoked_at_height("serial-1", 5));
+
+        let mut malformed = RevocationList::new();
+        malformed.records.insert(
+            "incorrect-index".into(),
+            list.records().next().unwrap().clone(),
+        );
+        malformed.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
+        assert_eq!(
+            malformed
+                .verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+                .unwrap_err(),
+            "revocation list record key does not match signed serial"
         );
     }
 

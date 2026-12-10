@@ -20,7 +20,7 @@ Before starting, provision these files outside the node containers:
 
 The compose mounts each node's provisioning directory into its own container, so use distinct matching certificates and keys. The entrypoint copies each node key into its writable data volume with mode `0600`; keep provisioning directories private on the Docker host.
 
-The CLI does not yet include a CA/provisioning utility. Generate and sign this material in a separate trusted CA workflow. `init --provision-local-ca` is an explicit development-only mode and must not be used for validator deployments. The transport CA and node TLS keys are separate from the block-signing CA and node keys.
+The CLI does not yet include a CA/provisioning utility. Generate and sign this material in a separate trusted CA workflow. `init --provision-local-ca` is an explicit development-only mode and must not be used for validator deployments. The transport CA and node TLS keys are separate from the block-signing CA and node keys. Each container mounts only the public transport CA certificate and its own TLS directory. Provisioning files are excluded from the Docker build context.
 
 ## Start
 From `CReamChainCLI/`:
