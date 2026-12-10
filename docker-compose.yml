@@ -18,11 +18,15 @@ services:
       CHAIN_ID: creamchain-main
       TRUSTED_CA_PUBLIC_KEY_FILE: /provisioning/trust/ca.pub
       REVOCATION_LIST_FILE: /provisioning/trust/revocations.json
+      TLS_CA_FILE: /provisioning/tls/ca.pem
+      TLS_CERT_FILE: /provisioning/tls/node-1/cert.pem
+      TLS_KEY_FILE: /provisioning/tls/node-1/key.pem
       PEERS: node2:7001,node3:7001
     volumes:
       - node1-data:/data
       - ./provisioning/trust:/provisioning/trust:ro
       - ./provisioning/node-1:/provisioning/node-1:ro
+      - ./provisioning/tls:/provisioning/tls:ro
     ports:
       - "7001:7001"
     networks: [creamnet]
@@ -44,12 +48,16 @@ services:
       CHAIN_ID: creamchain-main
       TRUSTED_CA_PUBLIC_KEY_FILE: /provisioning/trust/ca.pub
       REVOCATION_LIST_FILE: /provisioning/trust/revocations.json
+      TLS_CA_FILE: /provisioning/tls/ca.pem
+      TLS_CERT_FILE: /provisioning/tls/node-2/cert.pem
+      TLS_KEY_FILE: /provisioning/tls/node-2/key.pem
       PEERS: node1:7001,node3:7001
       SYNC_PEER: node1:7001
     volumes:
       - node2-data:/data
       - ./provisioning/trust:/provisioning/trust:ro
       - ./provisioning/node-2:/provisioning/node-2:ro
+      - ./provisioning/tls:/provisioning/tls:ro
     ports:
       - "7002:7001"
     depends_on: [node1]
@@ -67,6 +75,9 @@ services:
       TRUSTED_CA_ID: local-ca
       NETWORK_ID: creamchain-local
       CHAIN_ID: creamchain-main
+      TLS_CA_FILE: /provisioning/tls/ca.pem
+      TLS_CERT_FILE: /provisioning/tls/node-3/cert.pem
+      TLS_KEY_FILE: /provisioning/tls/node-3/key.pem
       PEERS: node1:7001,node2:7001
       SYNC_PEER: node1:7001
       TRUSTED_CA_PUBLIC_KEY_FILE: /provisioning/trust/ca.pub
@@ -74,6 +85,7 @@ services:
     volumes:
       - node3-data:/data
       - ./provisioning/trust:/provisioning/trust:ro
+      - ./provisioning/tls:/provisioning/tls:ro
     ports:
       - "7003:7001"
     depends_on: [node1]

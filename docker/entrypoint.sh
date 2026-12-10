@@ -14,6 +14,17 @@ NODE_PRIVATE_KEY_FILE="${NODE_PRIVATE_KEY_FILE:-/provisioning/node-${NODE_ID#nod
 REVOCATION_LIST_FILE="${REVOCATION_LIST_FILE:-/provisioning/trust/revocations.json}"
 PEERS="${PEERS:-}" # comma-separated host:port
 SYNC_PEER="${SYNC_PEER:-}" # host:port
+TLS_CA_FILE="${TLS_CA_FILE:-/provisioning/trust/tls-ca.pem}"
+TLS_CERT_FILE="${TLS_CERT_FILE:-/provisioning/$NODE_ID/tls-cert.pem}"
+TLS_KEY_FILE="${TLS_KEY_FILE:-/provisioning/$NODE_ID/tls.key}"
+
+for file in "$TLS_CA_FILE" "$TLS_CERT_FILE" "$TLS_KEY_FILE"; do
+  if [[ ! -f "$file" || ! -r "$file" || ! -s "$file" ]]; then
+    echo "[entrypoint] missing, empty or unreadable TLS file: $file" >&2
+    exit 1
+  fi
+done
+tls_args=(--tls-ca "$TLS_CA_FILE" --tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_FILE")
 
 mkdir -p "$DATA_DIR"
 if [[ "$ROLE" == validator && ! -f "$DATA_DIR/node.key" ]]; then
@@ -52,8 +63,12 @@ if [[ -n "$SYNC_PEER" ]]; then
   echo "[entrypoint] initial sync from $SYNC_PEER"
   # Retry a few times because peer may still be starting.
   for i in $(seq 1 20); do
-    if creamchain-cli --data-dir "$DATA_DIR" sync --peer "$SYNC_PEER"; then
+    if creamchain-cli --data-dir "$DATA_DIR" sync --peer "$SYNC_PEER" "${tls_args[@]}"; then
       break
+    fi
+    if [[ "$i" == 20 ]]; then
+      echo "[entrypoint] initial sync failed after $i attempts" >&2
+      exit 1
     fi
     echo "[entrypoint] sync attempt $i failed, retrying..."
     sleep 1
@@ -61,4 +76,4 @@ if [[ -n "$SYNC_PEER" ]]; then
 fi
 
 echo "[entrypoint] starting serve on $LISTEN_ADDR"
-exec creamchain-cli --data-dir "$DATA_DIR" serve --listen "$LISTEN_ADDR"
+exec creamchain-cli --data-dir "$DATA_DIR" serve --listen "$LISTEN_ADDR" "${tls_args[@]}"

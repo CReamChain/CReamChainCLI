@@ -939,6 +939,9 @@ pub fn cmd_broadcast_block(
 }
 
 #[cfg(test)]
+mod mtls_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::NodeRole;
@@ -958,7 +961,7 @@ mod tests {
         std::env::temp_dir().join(format!("creamchain_net_{name}_{nanos}"))
     }
 
-    fn seed_shared_ca(dir_a: &Path, dir_b: &Path) {
+    pub(super) fn seed_shared_ca(dir_a: &Path, dir_b: &Path) {
         let ca = generate_signing_key().unwrap();
         let hex = signing_key_to_hex(&ca);
         fs::create_dir_all(dir_a).unwrap();
@@ -977,7 +980,7 @@ mod tests {
         }
     }
 
-    fn init_validator(dir: &Path, node_id: &str, serial: &str) {
+    pub(super) fn init_validator(dir: &Path, node_id: &str, serial: &str) {
         init_validator_on_network(dir, node_id, serial, "creamchain-local", "creamchain-main");
     }
 
