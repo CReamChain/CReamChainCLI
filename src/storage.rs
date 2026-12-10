@@ -130,6 +130,15 @@ pub fn load_state(data_dir: &Path) -> Result<NodeState, StorageError> {
     let raw = fs::read_to_string(path)?;
     let state: NodeState = serde_json::from_str(&raw)?;
     let chain = state.blockchain()?;
+    state
+        .revocations
+        .verify(
+            &state.manifest.trusted_ca_id,
+            &state.manifest.trusted_ca_public_key,
+            &state.manifest.network_id,
+            &state.manifest.chain_id,
+        )
+        .map_err(StorageError::InvalidState)?;
     chain
         .validate_authorized(&state.revocations, current_unix_time()?)
         .map_err(StorageError::Chain)?;
@@ -252,10 +261,17 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
         manifest.chain_id.clone(),
         genesis,
     )?;
+    let mut revocations = RevocationList::new();
+    revocations.sign(
+        &manifest.trusted_ca_id,
+        &manifest.network_id,
+        &manifest.chain_id,
+        &ca_signing,
+    );
     let state = NodeState {
         manifest,
         node,
-        revocations: RevocationList::new(),
+        revocations,
         chain: chain.into_blocks(),
         mempool: Vec::new(),
         peers: Vec::new(),

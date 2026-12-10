@@ -1,7 +1,8 @@
-use crate::crypto::{canonical_payload, verify_payload_hex};
+use crate::crypto::{canonical_payload, sign_payload_hex, verify_payload_hex};
 use crate::manifest::MANIFEST_VERSION;
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeRole {
@@ -68,7 +69,9 @@ pub struct RevocationRecord {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationList {
-    revoked_serials: BTreeSet<String>,
+    records: BTreeMap<String, RevocationRecord>,
+    pub issuer_ca_id: String,
+    pub signature: String,
 }
 
 impl RevocationList {
@@ -77,11 +80,50 @@ impl RevocationList {
     }
 
     pub fn revoke(&mut self, record: RevocationRecord) {
-        self.revoked_serials.insert(record.serial);
+        self.records.insert(record.serial.clone(), record);
     }
 
     pub fn is_revoked(&self, serial: &str) -> bool {
-        self.revoked_serials.contains(serial)
+        self.records.contains_key(serial)
+    }
+
+    pub fn payload_bytes(&self, network_id: &str, chain_id: &str) -> Vec<u8> {
+        let mut fields = vec![
+            network_id.as_bytes().to_vec(),
+            chain_id.as_bytes().to_vec(),
+            self.issuer_ca_id.as_bytes().to_vec(),
+        ];
+        for record in self.records.values() {
+            fields.extend([
+                record.serial.as_bytes().to_vec(),
+                record.revoked_at.to_be_bytes().to_vec(),
+                record.reason.as_bytes().to_vec(),
+            ]);
+        }
+        canonical_payload(b"creamchain/revocation-list/v1", &fields)
+    }
+
+    pub fn sign(&mut self, ca_id: &str, network_id: &str, chain_id: &str, key: &SigningKey) {
+        self.issuer_ca_id = ca_id.to_string();
+        self.signature = sign_payload_hex(key, &self.payload_bytes(network_id, chain_id));
+    }
+
+    pub fn verify(
+        &self,
+        trusted_ca_id: &str,
+        trusted_ca_public_key: &str,
+        network_id: &str,
+        chain_id: &str,
+    ) -> Result<(), String> {
+        if self.issuer_ca_id != trusted_ca_id {
+            return Err("revocation list issuer mismatch".into());
+        }
+        verify_payload_hex(
+            trusted_ca_public_key,
+            &self.payload_bytes(network_id, chain_id),
+            &self.signature,
+        )
+        .map_err(|e| format!("invalid revocation list signature: {e}"))
     }
 }
 
@@ -269,6 +311,31 @@ mod tests {
             public_key: Some(node_pub),
             certificate: Some(cert),
         }
+    }
+
+    #[test]
+    fn signed_revocation_list_is_verified() {
+        let (ca_id, ca_pub, ca) = setup();
+        let mut list = RevocationList::new();
+        list.revoke(RevocationRecord {
+            serial: "serial-1".into(),
+            revoked_at: 120,
+            reason: "compromised".into(),
+        });
+        list.sign(&ca_id, "creamchain-local", "creamchain-main", &ca);
+        assert!(
+            list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+                .is_ok()
+        );
+        list.revoke(RevocationRecord {
+            serial: "serial-2".into(),
+            revoked_at: 121,
+            reason: "tampered".into(),
+        });
+        assert!(
+            list.verify(&ca_id, &ca_pub, "creamchain-local", "creamchain-main")
+                .is_err()
+        );
     }
 
     #[test]

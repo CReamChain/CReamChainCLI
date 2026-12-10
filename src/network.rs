@@ -44,6 +44,7 @@ pub enum NetResponse {
     },
     Chain {
         manifest: crate::manifest::NetworkManifest,
+        revocations: crate::auth::RevocationList,
         blocks: Vec<Block>,
     },
     Ok {
@@ -204,6 +205,7 @@ fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
             Ok(s) => match validate_network_limits(&s) {
                 Ok(()) => NetResponse::Chain {
                     manifest: s.manifest,
+                    revocations: s.revocations,
                     blocks: s.chain,
                 },
                 Err(e) => NetResponse::Error {
@@ -374,7 +376,12 @@ pub fn cmd_peers_list(data_dir: &Path) -> Result<String, CommandError> {
 
 pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
     let resp = send_request(peer, &NetRequest::GetChain)?;
-    let NetResponse::Chain { manifest, blocks } = resp else {
+    let NetResponse::Chain {
+        manifest,
+        revocations,
+        blocks,
+    } = resp
+    else {
         return Err(CommandError::InvalidInput(format!(
             "unexpected response from {peer}"
         )));
@@ -385,13 +392,21 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
             "peer network manifest mismatch".into(),
         ));
     }
+    revocations
+        .verify(
+            &manifest.trusted_ca_id,
+            &manifest.trusted_ca_public_key,
+            &manifest.network_id,
+            &manifest.chain_id,
+        )
+        .map_err(CommandError::InvalidInput)?;
     let remote = crate::chain::Blockchain::from_blocks_authorized(
         manifest.trusted_ca_id.clone(),
         manifest.trusted_ca_public_key.clone(),
         manifest.network_id.clone(),
         manifest.chain_id.clone(),
         blocks.clone(),
-        &state.revocations,
+        &revocations,
         current_unix_time()?,
     )?;
     manifest
@@ -415,6 +430,7 @@ pub fn cmd_sync(data_dir: &Path, peer: &str) -> Result<String, CommandError> {
         ));
     }
     let new_height = remote.height();
+    state.revocations = revocations;
     state.replace_chain(remote);
     // clear mempool txs included remotely
     let included: std::collections::BTreeSet<String> = state
