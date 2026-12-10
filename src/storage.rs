@@ -322,6 +322,33 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_tampered_manifest_genesis() {
+        let dir = temp_dir("tampered_manifest");
+        init_state(
+            &dir,
+            InitConfig {
+                trusted_ca_id: "local-ca".into(),
+                node_id: "node-1".into(),
+                role: NodeRole::AuthorizedValidator,
+                cert_serial: "s1".into(),
+                cert_not_before: 0,
+                cert_not_after: 1000,
+                timestamp: 100,
+                network_id: "creamchain-local".into(),
+                chain_id: "creamchain-main".into(),
+            },
+        )
+        .unwrap();
+        let mut state = load_state(&dir).unwrap();
+        state.manifest.genesis_hash = "forged-genesis".into();
+        fs::write(state_path(&dir), serde_json::to_string(&state).unwrap()).unwrap();
+
+        let err = load_state(&dir).unwrap_err();
+        assert!(err.to_string().contains("manifest genesis_hash"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn state_with_mempool_roundtrips() {
         let dir = temp_dir("mempool");
         let mut state = init_state(
