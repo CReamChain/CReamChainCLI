@@ -17,6 +17,22 @@ impl Blockchain {
         Ok(chain)
     }
 
+    pub fn from_blocks(
+        trusted_ca_id: impl Into<String>,
+        blocks: Vec<Block>,
+    ) -> Result<Self, ChainError> {
+        let chain = Self {
+            trusted_ca_id: trusted_ca_id.into(),
+            blocks,
+        };
+        chain.validate_basic()?;
+        Ok(chain)
+    }
+
+    pub fn into_blocks(self) -> Vec<Block> {
+        self.blocks
+    }
+
     pub fn trusted_ca_id(&self) -> &str {
         &self.trusted_ca_id
     }
