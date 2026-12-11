@@ -100,7 +100,7 @@ enum Commands {
         #[command(flatten)]
         tls: TlsArgs,
     },
-    /// Serve read-only node status over HTTPS without client certificates
+    /// Serve read-only node status and paged blocks over HTTPS without client certificates
     ServeStatus {
         #[arg(long, default_value = "127.0.0.1:7443")]
         listen: String,

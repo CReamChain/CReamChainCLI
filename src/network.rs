@@ -642,32 +642,41 @@ pub(crate) fn node_status(data_dir: &Path) -> NetResponse {
     }
 }
 
+fn chain_response(
+    data_dir: &Path,
+    start: usize,
+    limit: usize,
+) -> Result<NetResponse, CommandError> {
+    let state = storage::load_state(data_dir)?;
+    chain_response_from_state(state, start, limit)
+}
+
+pub(crate) fn chain_response_from_state(
+    state: NodeState,
+    start: usize,
+    limit: usize,
+) -> Result<NetResponse, CommandError> {
+    let (blocks, next_start) = chain_page(&state, start, limit)?;
+    let tip = state.chain.last().expect("validated chain is non-empty");
+    Ok(NetResponse::Chain {
+        manifest: state.manifest,
+        revocations: state.revocations,
+        chain_height: tip.header.index,
+        tip_hash: tip.hash.clone(),
+        start,
+        blocks,
+        next_start,
+    })
+}
+
 fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
     match req {
         NetRequest::Ping => NetResponse::Pong,
         NetRequest::Status => node_status(data_dir),
-        NetRequest::GetChain { start, limit } => match storage::load_state(data_dir) {
-            Ok(state) => match chain_page(&state, start, limit) {
-                Ok((blocks, next_start)) => NetResponse::Chain {
-                    manifest: state.manifest,
-                    revocations: state.revocations,
-                    chain_height: state.chain.last().map_or(0, |block| block.header.index),
-                    tip_hash: state
-                        .chain
-                        .last()
-                        .map_or_else(String::new, |block| block.hash.clone()),
-                    start,
-                    blocks,
-                    next_start,
-                },
-                Err(error) => NetResponse::Error {
-                    message: error.to_string(),
-                },
-            },
-            Err(error) => NetResponse::Error {
+        NetRequest::GetChain { start, limit } => chain_response(data_dir, start, limit)
+            .unwrap_or_else(|error| NetResponse::Error {
                 message: error.to_string(),
-            },
-        },
+            }),
         NetRequest::SubmitTx { tx } => match submit_tx_internal(data_dir, tx) {
             Ok(msg) => NetResponse::Ok { message: msg },
             Err(e) => NetResponse::Error {

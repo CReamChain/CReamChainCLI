@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STATUS_PATH: &str = "/v1/status";
+const BLOCKS_PATH: &str = "/v1/blocks";
 const MAX_HEADERS: usize = 8192;
-const MAX_BODY: usize = 8192;
+const MAX_STATUS_BODY: usize = 8192;
 
 pub fn serve(
     data_dir: &Path,
@@ -34,7 +35,7 @@ pub(crate) fn handle_client(
         ["GET", STATUS_PATH, "HTTP/1.0" | "HTTP/1.1"] => match network::node_status(data_dir) {
             response @ NetResponse::Status { .. } => {
                 let body = serde_json::to_vec(&response).map_err(http_error)?;
-                if body.len() <= MAX_BODY {
+                if body.len() <= MAX_STATUS_BODY {
                     ("200 OK", body)
                 } else {
                     unavailable()
@@ -42,6 +43,11 @@ pub(crate) fn handle_client(
             }
             _ => unavailable(),
         },
+        ["GET", target, "HTTP/1.0" | "HTTP/1.1"]
+            if target.split('?').next() == Some(BLOCKS_PATH) =>
+        {
+            blocks_response(data_dir, target)?
+        }
         ["GET", _, "HTTP/1.0" | "HTTP/1.1"] => {
             ("404 Not Found", br#"{"error":"not found"}"#.to_vec())
         }
@@ -70,10 +76,89 @@ fn unavailable() -> (&'static str, Vec<u8>) {
     )
 }
 
+fn blocks_response(data_dir: &Path, target: &str) -> Result<(&'static str, Vec<u8>), CommandError> {
+    let Some((start, limit)) = page_parameters(target) else {
+        return Ok((
+            "400 Bad Request",
+            br#"{"error":"invalid page parameters"}"#.to_vec(),
+        ));
+    };
+    let Ok(state) = crate::storage::load_state(data_dir) else {
+        return Ok(unavailable());
+    };
+    if start >= state.chain.len() {
+        return Ok((
+            "404 Not Found",
+            br#"{"error":"start height is out of range"}"#.to_vec(),
+        ));
+    }
+    match network::chain_response_from_state(state, start, limit) {
+        Ok(page) => {
+            let body = serde_json::to_vec(&page).map_err(http_error)?;
+            Ok(("200 OK", body))
+        }
+        Err(_) => Ok(unavailable()),
+    }
+}
+
+fn page_parameters(target: &str) -> Option<(usize, usize)> {
+    let (_, query) = target.split_once('?')?;
+    let mut start = None;
+    let mut limit = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value = value.parse().ok()?;
+        match key {
+            "start" if start.is_none() => start = Some(value),
+            "limit" if limit.is_none() => limit = Some(value),
+            _ => return None,
+        }
+    }
+    let limit =
+        limit.filter(|limit| (1..=crate::limits::MAX_BLOCKS_PER_CHAIN_PAGE).contains(limit))?;
+    Some((start?, limit))
+}
+
 pub fn fetch(
     address: SocketAddr,
     server_name: &str,
     ca: &Path,
+) -> Result<NetResponse, CommandError> {
+    match fetch_response(address, server_name, ca, STATUS_PATH, MAX_STATUS_BODY)? {
+        response @ NetResponse::Status { .. } => Ok(response),
+        _ => Err(http_error("unexpected status payload")),
+    }
+}
+
+pub fn fetch_blocks(
+    address: SocketAddr,
+    server_name: &str,
+    ca: &Path,
+    start: usize,
+    limit: usize,
+) -> Result<NetResponse, CommandError> {
+    let target = format!("{BLOCKS_PATH}?start={start}&limit={limit}");
+    match fetch_response(
+        address,
+        server_name,
+        ca,
+        &target,
+        network::MAX_JSON_LINE_BYTES,
+    )? {
+        page @ NetResponse::Chain { start: actual, .. } if actual == start => Ok(page),
+        _ => Err(http_error("unexpected chain page payload")),
+    }
+}
+
+fn fetch_response(
+    address: SocketAddr,
+    server_name: &str,
+    ca: &Path,
+    target: &str,
+    max_body: usize,
 ) -> Result<NetResponse, CommandError> {
     let name = network::tls_server_name(&address.to_string(), Some(server_name))?;
     let config = tls::https_client_config(ca).map_err(http_error)?;
@@ -86,7 +171,7 @@ pub fn fetch(
         Err(_) => server_name.to_owned(),
     };
     let request = format!(
-        "GET {STATUS_PATH} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
+        "GET {target} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
         address.port()
     );
     network::write_bounded(&mut stream, request.as_bytes(), deadline).map_err(http_error)?;
@@ -105,14 +190,11 @@ pub fn fetch(
     let length = lengths
         .next()
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|length| *length <= MAX_BODY && lengths.next().is_none())
+        .filter(|length| *length <= max_body && lengths.next().is_none())
         .ok_or_else(|| http_error("missing or invalid Content-Length"))?;
     let mut body = vec![0; length];
     reader.read_exact(&mut body).map_err(http_error)?;
-    match serde_json::from_slice(&body).map_err(http_error)? {
-        response @ NetResponse::Status { .. } => Ok(response),
-        _ => Err(http_error("unexpected status payload")),
-    }
+    serde_json::from_slice(&body).map_err(http_error)
 }
 
 fn read_headers(reader: &mut impl BufRead) -> io::Result<String> {
@@ -131,5 +213,5 @@ fn read_headers(reader: &mut impl BufRead) -> io::Result<String> {
 }
 
 fn http_error(error: impl std::fmt::Display) -> CommandError {
-    CommandError::InvalidInput(format!("HTTPS status: {error}"))
+    CommandError::InvalidInput(format!("HTTPS read API: {error}"))
 }

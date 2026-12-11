@@ -34,6 +34,7 @@ Nodes/ports:
 - `node2` (validator): `localhost:7002`
 - `node3` (observer):  `localhost:7003`
 - Observer HTTPS status: `https://node3:7443/v1/status`, published only on host `127.0.0.1`. Connect to that address with TLS server name `node3` and trust `provisioning/tls/ca.pem`. This read-only listener uses TLS 1.3 and accepts clients without a certificate. The node-to-node port uses mTLS.
+- Observer block pages: `GET /v1/blocks?start=0&limit=64` on the same listener. Both query parameters are required. `start` is a zero-based block height and `limit` is between 1 and 64. The response contains the network manifest, signed revocation list, tip height and hash, blocks, and `next_start` (`null` at the end). Pages may contain fewer blocks to stay under 1 MiB. Each request uses the node's current state, so compare the tip and revocation list across pages when downloading a snapshot.
 
 ## Useful commands (separate terminal)
 

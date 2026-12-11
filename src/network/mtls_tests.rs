@@ -191,7 +191,7 @@ fn https_status_accepts_clients_without_a_certificate_and_verifies_server_identi
     tests::init_validator(&data, "status-node", "status-cert");
     let config = tls::https_server_config(&path("server.pem"), &path("server.key")).unwrap();
 
-    let fetch = |name, ca| {
+    let with_status_server = |name, ca, page: Option<(usize, usize)>| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let config = Arc::clone(&config);
@@ -205,17 +205,65 @@ fn https_status_accepts_clients_without_a_certificate_and_verifies_server_identi
                 Instant::now() + NETWORK_TIMEOUT,
             )
         });
-        let response = crate::https_status::fetch(address, name, &path(ca));
+        let response = match page {
+            Some((start, limit)) => {
+                crate::https_status::fetch_blocks(address, name, &path(ca), start, limit)
+            }
+            None => crate::https_status::fetch(address, name, &path(ca)),
+        };
         (response, worker.join().unwrap())
     };
 
-    let (response, server) = fetch("server.test", "trusted.pem");
+    let (response, server) = with_status_server("server.test", "trusted.pem", None);
     server.unwrap();
     assert!(
         matches!(response.unwrap(), NetResponse::Status { node_id, height: 0, .. } if node_id == "status-node")
     );
-    assert!(fetch("wrong.test", "trusted.pem").0.is_err());
-    assert!(fetch("server.test", "foreign.pem").0.is_err());
+    assert!(
+        with_status_server("wrong.test", "trusted.pem", None)
+            .0
+            .is_err()
+    );
+    assert!(
+        with_status_server("server.test", "foreign.pem", None)
+            .0
+            .is_err()
+    );
+
+    crate::commands::cmd_propose_block(&data, 150, 0, true, None).unwrap();
+    let (first, server) = with_status_server("server.test", "trusted.pem", Some((0, 1)));
+    server.unwrap();
+    let NetResponse::Chain {
+        blocks,
+        chain_height: 1,
+        next_start: Some(1),
+        tip_hash,
+        ..
+    } = first.unwrap()
+    else {
+        panic!("expected the first page with a continuation cursor");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].header.index, 0);
+    let (last, server) = with_status_server("server.test", "trusted.pem", Some((1, 1)));
+    server.unwrap();
+    let NetResponse::Chain {
+        blocks,
+        chain_height: 1,
+        next_start: None,
+        ..
+    } = last.unwrap()
+    else {
+        panic!("expected the final page");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, tip_hash);
+
+    for (page, expected) in [((0, 0), "400"), ((2, 1), "404")] {
+        let (response, server) = with_status_server("server.test", "trusted.pem", Some(page));
+        server.unwrap();
+        assert!(response.unwrap_err().to_string().contains(expected));
+    }
 }
 
 #[test]
