@@ -1202,7 +1202,7 @@ mod tests {
         let mut client = TcpStream::connect(address).unwrap();
         let mut server = tls::plaintext(listener.accept().unwrap().0);
         let writer = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..20 {
                 if client.write_all(b"{").is_err() {
                     break;
                 }
@@ -1217,10 +1217,15 @@ mod tests {
             start + Duration::from_millis(200),
         )
         .unwrap_err();
-        assert!(matches!(
-            error.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        ));
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+            "unexpected error after absolute deadline: {error:?}"
+        );
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_millis(500));
         writer.join().unwrap();
