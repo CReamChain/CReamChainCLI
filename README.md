@@ -57,6 +57,12 @@ cargo run --locked -- --data-dir .creamchain verify
 
 `--provision-local-ca` нельзя использовать для production validator. Обычная инициализация требует заранее выданные CA public key, node certificate, signed revocation list и собственный node private key. CA private key никогда не должен передаваться ноде.
 
+### Devnet с переводами
+
+Для новой сети передайте каждой ноде при `init` один и тот же файл `--allocations-file allocations.json`, одинаковые `--network-id` и `--chain-id` и общий доверенный application CA. Файл содержит JSON-массив объектов с полями `account` (64 строчных hex-символа публичного ключа Ed25519) и `amount` (положительное целое число в минимальных единицах). При инициализации адреса сортируются, дубли и переполнение суммы `u64` отклоняются. Manifest v2 закрепляет это распределение в genesis. Без этого флага `init` создаёт цепочку v1 с подписанными записями.
+
+Подписывайте перевод через `Transaction::sign_transfer(&manifest, &key)` и передавайте его поля в `submit-tx`. Подпись v2 связывает `id`, `from`, `to`, `amount` и `nonce` с `network_id`, `chain_id` и `genesis_hash`. Первый nonce отправителя равен 1. Mempool допускает одну ожидающую операцию на отправителя. Wallet читает подтверждённый баланс и последний nonce через `VerifiedChain::chain().account(address)` после проверки HTTPS-истории. Для неизвестного счёта в v2 возвращаются нули, для v1 возвращается `None`. Публичный HTTPS-приём переводов запланирован отдельно.
+
 ### Docker-сценарий
 
 Трёхнодовый сценарий с обязательным mTLS описан в [docker/README.md](docker/README.md). До запуска нужно подготовить provisioning-файлы, включая отдельные ключи и сертификаты для каждой ноды. Docker Desktop должен быть запущен.
@@ -124,6 +130,12 @@ cargo run --locked -- --data-dir .creamchain verify
 ```
 
 Do not use `--provision-local-ca` for a production validator. Normal initialization requires externally issued CA public key, node certificate, signed revocation list, and the node's private key. The CA private key must never be distributed to a node.
+
+### Transfer-enabled devnet
+
+Initialize each node in the new network with the same `--allocations-file allocations.json`, `--network-id`, `--chain-id`, and trusted application CA. The allocation file is a JSON array of objects with `account` (a 64-character lowercase hex Ed25519 public key) and `amount` (a positive integer in the smallest units). Initialization sorts the addresses and rejects duplicates and a total that would overflow `u64`. Manifest v2 commits the distribution to genesis. Without this flag, `init` creates a v1 signed-record chain.
+
+Use `Transaction::sign_transfer(&manifest, &key)` to sign a transfer and pass its fields to `submit-tx`. The v2 signature binds `id`, `from`, `to`, `amount`, and `nonce` to `network_id`, `chain_id`, and `genesis_hash`. The sender's first nonce is 1. The mempool permits one pending transfer per sender. Wallet can read the confirmed balance and last nonce through `VerifiedChain::chain().account(address)` after verifying the HTTPS history. An unknown account returns zeros in v2, and v1 returns `None`. Public HTTPS transfer submission is planned separately.
 
 ### Docker scenario
 

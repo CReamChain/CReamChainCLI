@@ -52,6 +52,9 @@ enum Commands {
         network_id: String,
         #[arg(long, default_value = "creamchain-main")]
         chain_id: String,
+        /// Initialize an account-enabled chain with a JSON array of {account, amount} entries
+        #[arg(long)]
+        allocations_file: Option<PathBuf>,
     },
     /// Show node/chain status
     Status,
@@ -239,7 +242,8 @@ fn run(cli: Cli) -> Result<String, CommandError> {
             timestamp,
             network_id,
             chain_id,
-        } => commands::cmd_init(
+            allocations_file,
+        } => commands::cmd_init_with_allocations(
             &cli.data_dir,
             InitArgs {
                 trusted_ca_id,
@@ -257,6 +261,7 @@ fn run(cli: Cli) -> Result<String, CommandError> {
                 network_id,
                 chain_id,
             },
+            allocations_file.as_deref(),
         ),
         Commands::Status => commands::cmd_status(&cli.data_dir),
         Commands::SubmitTx {

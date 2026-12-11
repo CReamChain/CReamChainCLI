@@ -77,6 +77,39 @@ impl Transaction {
             .map_err(|error| error.to_string())
     }
 
+    pub fn transfer_signing_payload(&self, manifest: &crate::NetworkManifest) -> Vec<u8> {
+        canonical_payload(
+            b"creamchain/transaction-signing/v2",
+            &[
+                manifest.network_id.as_bytes().to_vec(),
+                manifest.chain_id.as_bytes().to_vec(),
+                manifest.genesis_hash.as_bytes().to_vec(),
+                self.payload_for_signing(),
+            ],
+        )
+    }
+
+    pub fn sign_transfer(&mut self, manifest: &crate::NetworkManifest, signing_key: &SigningKey) {
+        self.from = verifying_key_to_hex(&signing_key.verifying_key());
+        self.signature = sign_payload_hex(signing_key, &self.transfer_signing_payload(manifest));
+    }
+
+    pub fn verify_transfer_signature(
+        &self,
+        manifest: &crate::NetworkManifest,
+    ) -> Result<(), String> {
+        let sender = crate::accounts::account_key(&self.from)?;
+        crate::accounts::account_key(&self.to)?;
+        let mut signature = [0; 64];
+        hex::decode_to_slice(&self.signature, &mut signature).map_err(|error| error.to_string())?;
+        sender
+            .verify_strict(
+                &self.transfer_signing_payload(manifest),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     pub fn payload_for_hash(&self) -> Vec<u8> {
         canonical_payload(
             b"creamchain/transaction/v1",
@@ -101,22 +134,26 @@ pub struct BlockHeader {
     pub proposer_node_id: String,
     pub proposer_public_key: String,
     pub nonce: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_allocation_hash: Option<String>,
 }
 
 impl BlockHeader {
     pub fn payload_for_hash(&self) -> Vec<u8> {
-        canonical_payload(
-            b"creamchain/block-header/v1",
-            &[
-                self.index.to_be_bytes().to_vec(),
-                self.prev_hash.as_bytes().to_vec(),
-                self.timestamp.to_be_bytes().to_vec(),
-                self.tx_root.as_bytes().to_vec(),
-                self.proposer_node_id.as_bytes().to_vec(),
-                self.proposer_public_key.as_bytes().to_vec(),
-                self.nonce.to_be_bytes().to_vec(),
-            ],
-        )
+        let mut fields = vec![
+            self.index.to_be_bytes().to_vec(),
+            self.prev_hash.as_bytes().to_vec(),
+            self.timestamp.to_be_bytes().to_vec(),
+            self.tx_root.as_bytes().to_vec(),
+            self.proposer_node_id.as_bytes().to_vec(),
+            self.proposer_public_key.as_bytes().to_vec(),
+            self.nonce.to_be_bytes().to_vec(),
+        ];
+        if let Some(allocation_hash) = &self.genesis_allocation_hash {
+            fields.push(allocation_hash.as_bytes().to_vec());
+            return canonical_payload(b"creamchain/account-genesis-header/v1", &fields);
+        }
+        canonical_payload(b"creamchain/block-header/v1", &fields)
     }
 }
 
@@ -196,6 +233,7 @@ pub enum ChainError {
     InvalidManifest(String),
     MissingProposerCertificate { index: u64 },
     InvalidTransactionSignature { id: String, reason: String },
+    InvalidTransfer { id: String, reason: String },
 }
 
 impl Display for ChainError {
@@ -223,6 +261,7 @@ impl Display for ChainError {
             Self::MissingProposerCertificate { index } => {
                 write!(f, "missing proposer certificate at block {index}")
             }
+            Self::InvalidTransfer { id, reason } => write!(f, "invalid transfer '{id}': {reason}"),
             Self::InvalidTransactionSignature { id, reason } => {
                 write!(f, "invalid transaction signature for '{id}': {reason}")
             }

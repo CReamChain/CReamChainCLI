@@ -11,6 +11,7 @@ pub struct Blockchain {
     network_id: String,
     chain_id: String,
     blocks: Vec<Block>,
+    accounts: Option<(crate::NetworkManifest, crate::accounts::Accounts)>,
 }
 
 impl Blockchain {
@@ -21,15 +22,13 @@ impl Blockchain {
         chain_id: impl Into<String>,
         genesis: Block,
     ) -> Result<Self, ChainError> {
-        let chain = Self {
-            trusted_ca_id: trusted_ca_id.into(),
-            trusted_ca_public_key: trusted_ca_public_key.into(),
-            network_id: network_id.into(),
-            chain_id: chain_id.into(),
-            blocks: vec![genesis],
-        };
-        chain.validate_basic()?;
-        Ok(chain)
+        Self::from_blocks(
+            trusted_ca_id,
+            trusted_ca_public_key,
+            network_id,
+            chain_id,
+            vec![genesis],
+        )
     }
 
     pub fn from_blocks(
@@ -45,9 +44,62 @@ impl Blockchain {
             network_id: network_id.into(),
             chain_id: chain_id.into(),
             blocks,
+            accounts: None,
         };
         chain.validate_basic()?;
         Ok(chain)
+    }
+
+    pub fn from_manifest(
+        manifest: &crate::NetworkManifest,
+        blocks: Vec<Block>,
+    ) -> Result<Self, ChainError> {
+        manifest
+            .validate_genesis(blocks.first().ok_or(ChainError::EmptyChain)?)
+            .map_err(ChainError::InvalidManifest)?;
+        let mut chain = Self {
+            trusted_ca_id: manifest.trusted_ca_id.clone(),
+            trusted_ca_public_key: manifest.trusted_ca_public_key.clone(),
+            network_id: manifest.network_id.clone(),
+            chain_id: manifest.chain_id.clone(),
+            blocks,
+            accounts: manifest.allocations.as_ref().map(|allocations| {
+                (
+                    manifest.clone(),
+                    crate::accounts::Accounts::new(allocations),
+                )
+            }),
+        };
+        chain.validate_basic()?;
+        if let Some((manifest, accounts)) = &mut chain.accounts {
+            for block in chain.blocks.iter().skip(1) {
+                accounts.apply(manifest, &block.transactions)?;
+            }
+        }
+        Ok(chain)
+    }
+
+    pub fn account(&self, address: &str) -> Option<crate::Account> {
+        self.accounts
+            .as_ref()
+            .map(|(_, accounts)| accounts.get(address))
+    }
+
+    pub(crate) fn validate_pending(&self, tx: &Transaction) -> Result<(), ChainError> {
+        if let Some((manifest, accounts)) = &self.accounts {
+            return accounts.validate(manifest, tx);
+        }
+        tx.verify_signature()
+            .map_err(|reason| ChainError::InvalidTransactionSignature {
+                id: tx.id.clone(),
+                reason,
+            })
+    }
+
+    pub(crate) fn revalidate_pending(&self, mempool: &mut Vec<Transaction>) {
+        if self.accounts.is_some() {
+            mempool.retain(|tx| self.validate_pending(tx).is_ok());
+        }
     }
 
     pub fn from_blocks_authorized(
@@ -104,6 +156,11 @@ impl Blockchain {
         if genesis.header.prev_hash != "GENESIS" {
             return Err(ChainError::InvalidGenesisPrevHash);
         }
+        if self.accounts.is_none() && genesis.header.genesis_allocation_hash.is_some() {
+            return Err(ChainError::InvalidManifest(
+                "account genesis requires its network manifest".into(),
+            ));
+        }
         self.validate_block_standalone(genesis)?;
 
         for window in self.blocks.windows(2) {
@@ -116,12 +173,15 @@ impl Blockchain {
     }
 
     fn validate_block_standalone(&self, block: &Block) -> Result<(), ChainError> {
-        for tx in &block.transactions {
-            tx.verify_signature()
-                .map_err(|reason| ChainError::InvalidTransactionSignature {
-                    id: tx.id.clone(),
-                    reason,
-                })?;
+        if block.header.index != 0 && block.header.genesis_allocation_hash.is_some() {
+            return Err(ChainError::InvalidManifest(
+                "allocation commitment is only valid in genesis".into(),
+            ));
+        }
+        if self.accounts.is_none() {
+            for tx in &block.transactions {
+                self.validate_pending(tx)?;
+            }
         }
         if block.proposer_signature.trim().is_empty() {
             return Err(ChainError::MissingProposerSignature {
@@ -278,6 +338,9 @@ impl Blockchain {
                 reason: "block proposer metadata does not match identity".to_string(),
             });
         }
+        if let Some((manifest, accounts)) = &mut self.accounts {
+            accounts.apply(manifest, &block.transactions)?;
+        }
         self.blocks.push(block);
         Ok(())
     }
@@ -298,6 +361,7 @@ impl Blockchain {
             proposer_node_id: proposer_node_id.into(),
             proposer_public_key: proposer_public_key.into(),
             nonce,
+            genesis_allocation_hash: None,
         }
     }
 }
@@ -317,6 +381,7 @@ pub fn make_genesis_block(
         proposer_node_id: proposer_node_id.into(),
         proposer_public_key: proposer_public_key.into(),
         nonce: 0,
+        genesis_allocation_hash: None,
     };
     Block::new_signed(header, transactions, proposer_signature)
 }
@@ -391,6 +456,7 @@ mod tests {
             proposer_node_id: identity.node_id.clone(),
             proposer_public_key: identity.public_key.clone().unwrap(),
             nonce: 0,
+            genesis_allocation_hash: None,
         };
         let sig = sign_header(&node_sk, &tmp);
         let genesis = make_genesis_block(
@@ -408,6 +474,96 @@ mod tests {
         )
         .unwrap();
         (chain, identity, node_sk, ca_id.to_string(), ca_pub)
+    }
+
+    #[test]
+    fn account_block_append_is_atomic_and_matches_replay() {
+        let (ca_id, ca_pub, ca) = setup_ca();
+        let (node, node_sk) = make_identity(&ca, &ca_id, "node-1", "s1");
+        let sender_key = generate_signing_key().unwrap();
+        let sender = verifying_key_to_hex(&sender_key.verifying_key());
+        let recipient_key = generate_signing_key().unwrap();
+        let recipient = verifying_key_to_hex(&recipient_key.verifying_key());
+        let mut manifest = crate::NetworkManifest::new(ca_id, ca_pub);
+        manifest
+            .set_allocations(vec![crate::Allocation {
+                account: sender.clone(),
+                amount: 100,
+            }])
+            .unwrap();
+        let mut chain =
+            Blockchain::from_manifest(&manifest, vec![manifest.expected_genesis()]).unwrap();
+        let build = |chain: &Blockchain, transactions: Vec<Transaction>| {
+            let header = chain.build_next_block_header(
+                150,
+                &node.node_id,
+                node.public_key.as_ref().unwrap(),
+                &transactions,
+                0,
+            );
+            let signature = sign_header(&node_sk, &header);
+            Block::new_signed_with_proposer(
+                header,
+                transactions,
+                signature,
+                node.role,
+                node.certificate.clone(),
+            )
+        };
+        let transfer = |id, amount, nonce| {
+            let mut tx = Transaction::new(id, "", &recipient, amount, nonce, "");
+            tx.sign_transfer(&manifest, &sender_key);
+            tx
+        };
+        let first = transfer("first", 60, 1);
+        let revocations = RevocationList::new();
+        let excessive = build(&chain, vec![first.clone(), transfer("second", 50, 2)]);
+        assert!(
+            chain
+                .append_block(excessive, &node, &revocations, 150)
+                .unwrap_err()
+                .to_string()
+                .contains("insufficient funds")
+        );
+        assert_eq!(chain.height(), 0);
+        assert_eq!(chain.account(&sender).unwrap().balance, 100);
+        assert_eq!(chain.account(&recipient), Some(crate::Account::default()));
+        let valid = build(&chain, vec![first.clone(), transfer("second", 20, 2)]);
+        chain.append_block(valid, &node, &revocations, 150).unwrap();
+        assert_eq!(
+            chain.account(&sender),
+            Some(crate::Account {
+                balance: 20,
+                last_nonce: 2
+            })
+        );
+        assert_eq!(
+            chain.account(&recipient),
+            Some(crate::Account {
+                balance: 80,
+                last_nonce: 0
+            })
+        );
+        assert!(
+            chain
+                .validate_pending(&first)
+                .unwrap_err()
+                .to_string()
+                .contains("already confirmed")
+        );
+        let replayed = Blockchain::from_manifest(&manifest, chain.blocks().to_vec()).unwrap();
+        replayed.validate_authorized(&revocations).unwrap();
+        assert_eq!(replayed.account(&sender), chain.account(&sender));
+        assert_eq!(replayed.account(&recipient), chain.account(&recipient));
+        let mut different = manifest.clone();
+        different
+            .set_allocations(vec![crate::Allocation {
+                account: sender,
+                amount: 101,
+            }])
+            .unwrap();
+        assert!(first.verify_transfer_signature(&different).is_err());
+        assert!(first.verify_signature().is_err());
     }
 
     #[test]

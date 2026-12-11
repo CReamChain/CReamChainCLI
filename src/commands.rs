@@ -71,6 +71,31 @@ impl From<ChainError> for CommandError {
 }
 
 pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError> {
+    cmd_init_with_allocations(data_dir, args, None)
+}
+
+pub fn cmd_init_with_allocations(
+    data_dir: &Path,
+    args: InitArgs,
+    allocations_file: Option<&Path>,
+) -> Result<String, CommandError> {
+    use std::io::Read;
+
+    let allocations = allocations_file
+        .map(|path| {
+            const MAX_BYTES: u64 = 128 * 1024;
+            let mut raw = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut raw))
+                .map_err(StorageError::Io)?;
+            if raw.len() as u64 > MAX_BYTES {
+                return Err(CommandError::InvalidInput(
+                    "allocation file exceeds 128 KiB".into(),
+                ));
+            }
+            serde_json::from_slice(&raw).map_err(|error| StorageError::Json(error).into())
+        })
+        .transpose()?;
     if args.role == NodeRole::AuthorizedValidator
         && !args.provision_local_ca
         && args.node_certificate_file.is_none()
@@ -130,7 +155,7 @@ pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError>
                 .and_then(|raw| serde_json::from_str(&raw).map_err(StorageError::Json))
         })
         .transpose()?;
-    let state = storage::init_state(
+    let state = storage::init_state_with_allocations(
         data_dir,
         InitConfig {
             trusted_ca_id: args.trusted_ca_id,
@@ -147,6 +172,7 @@ pub fn cmd_init(data_dir: &Path, args: InitArgs) -> Result<String, CommandError>
             network_id: args.network_id,
             chain_id: args.chain_id,
         },
+        allocations,
     )?;
     Ok(format!(
         "Initialized node '{}' (role: {:?}) at {}. Chain height: {}. CA pubkey: {}",
@@ -190,9 +216,6 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
         args.nonce,
         args.signature,
     );
-    tx.verify_signature().map_err(|error| {
-        CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
-    })?;
     storage::validate_mempool_limits(std::slice::from_ref(&tx))
         .map_err(CommandError::InvalidInput)?;
     let _lock = storage::StateLock::acquire(data_dir)?;
@@ -203,6 +226,7 @@ pub fn cmd_submit_tx(data_dir: &Path, args: SubmitTxArgs) -> Result<String, Comm
             tx.id
         )));
     }
+    state.validate_pending_addition(&tx)?;
     storage::validate_mempool_addition(&state.mempool, &tx).map_err(CommandError::InvalidInput)?;
     state.mempool.push(tx.clone());
     storage::save_state_unlocked(data_dir, &state)?;
@@ -296,8 +320,8 @@ pub fn cmd_propose_block(
     chain.append_block(block, &state.node, &state.revocations, current_unix_time()?)?;
     let new_height = chain.height();
     let tip_hash = chain.tip().hash.clone();
-    state.replace_chain(chain);
     state.mempool.drain(..tx_count);
+    state.replace_chain(chain);
     storage::save_state_unlocked(data_dir, &state)?;
     drop(_lock);
 
@@ -457,26 +481,118 @@ mod tests {
     }
 
     fn init_validator(dir: &Path) {
-        cmd_init(
-            dir,
-            InitArgs {
-                trusted_ca_id: "local-ca".into(),
-                trusted_ca_public_key: None,
-                trusted_ca_public_key_file: None,
-                node_certificate_file: None,
-                revocation_list_file: None,
-                provision_local_ca: true,
-                node_id: "node-1".into(),
-                role: NodeRole::AuthorizedValidator,
-                cert_serial: "s1".into(),
-                cert_not_before: 0,
-                cert_not_after: u64::MAX,
-                timestamp: 100,
-                network_id: "creamchain-local".into(),
-                chain_id: "creamchain-main".into(),
-            },
+        cmd_init(dir, validator_args()).unwrap();
+    }
+
+    fn validator_args() -> InitArgs {
+        InitArgs {
+            trusted_ca_id: "local-ca".into(),
+            trusted_ca_public_key: None,
+            trusted_ca_public_key_file: None,
+            node_certificate_file: None,
+            revocation_list_file: None,
+            provision_local_ca: true,
+            node_id: "node-1".into(),
+            role: NodeRole::AuthorizedValidator,
+            cert_serial: "s1".into(),
+            cert_not_before: 0,
+            cert_not_after: u64::MAX,
+            timestamp: 100,
+            network_id: "creamchain-local".into(),
+            chain_id: "creamchain-main".into(),
+        }
+    }
+
+    #[test]
+    fn allocated_devnet_persists_confirmed_transfers() {
+        let dir = temp_dir("account-devnet");
+        fs::create_dir_all(&dir).unwrap();
+        let sender_key = crate::crypto::generate_signing_key().unwrap();
+        let recipient_key = crate::crypto::generate_signing_key().unwrap();
+        let sender = crate::crypto::verifying_key_to_hex(&sender_key.verifying_key());
+        let recipient = crate::crypto::verifying_key_to_hex(&recipient_key.verifying_key());
+        let allocations = dir.join("allocations.json");
+        fs::write(
+            &allocations,
+            serde_json::to_vec(&[crate::Allocation {
+                account: sender.clone(),
+                amount: 100,
+            }])
+            .unwrap(),
         )
         .unwrap();
+        cmd_init_with_allocations(&dir, validator_args(), Some(&allocations)).unwrap();
+        let manifest = storage::load_state(&dir).unwrap().manifest;
+        let submit = |id, amount, nonce| {
+            let mut tx = Transaction::new(id, "", &recipient, amount, nonce, "");
+            tx.sign_transfer(&manifest, &sender_key);
+            cmd_submit_tx(
+                &dir,
+                SubmitTxArgs {
+                    id: tx.id,
+                    from: tx.from,
+                    to: tx.to,
+                    amount: tx.amount,
+                    nonce: tx.nonce,
+                    signature: tx.signature,
+                    broadcast: None,
+                },
+            )
+        };
+        assert!(
+            submit("too-much", 101, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("insufficient funds")
+        );
+        assert!(
+            submit("nonce-gap", 40, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("expected sender nonce 1")
+        );
+        submit("transfer", 40, 1).unwrap();
+        assert!(
+            submit("pending", 40, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("pending transfer")
+        );
+        let pending = storage::load_state(&dir).unwrap();
+        assert_eq!(pending.mempool.len(), 1);
+        assert_eq!(
+            pending
+                .blockchain()
+                .unwrap()
+                .account(&sender)
+                .unwrap()
+                .balance,
+            100
+        );
+        cmd_propose_block(&dir, 150, 0, false, None).unwrap();
+        let confirmed = storage::load_state(&dir).unwrap();
+        assert!(confirmed.mempool.is_empty());
+        let chain = confirmed.blockchain().unwrap();
+        assert_eq!(
+            chain.account(&sender),
+            Some(crate::Account {
+                balance: 60,
+                last_nonce: 1
+            })
+        );
+        assert_eq!(
+            chain.account(&recipient),
+            Some(crate::Account {
+                balance: 40,
+                last_nonce: 0
+            })
+        );
+        assert!(
+            submit("transfer", 40, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("already confirmed")
+        );
     }
 
     #[test]
