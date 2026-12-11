@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.1.1 - release candidate
 
 - Pin network identity and deterministic genesis in a versioned manifest.
 - Validate CA-issued proposer certificates and Ed25519 transaction signatures; support signed revocation lists with height-based activation and rollback checks.

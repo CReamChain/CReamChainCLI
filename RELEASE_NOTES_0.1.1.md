@@ -1,4 +1,4 @@
-# CReamChainCLI 0.1.1 - release notes draft
+# CReamChainCLI 0.1.1 - release candidate
 
 CReamChainCLI is the Rust node and CLI for CReamChain. This MVP focuses on running a small network with CA-authorized validators. It adds pinned network identity, signed block and transaction validation, mTLS, paged sync that preserves local history, and manual distribution of signed validator revocations.
 

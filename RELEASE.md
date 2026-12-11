@@ -17,8 +17,9 @@ The repository workflow uses Pull Requests. Do not push directly to `master` or 
 1. Confirm that `dev` contains the agreed MVP scope and that the working tree is clean.
 2. Create `release/0.1.1` from `dev`.
 3. Update `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and release notes to `0.1.1`.
-4. Run the full CI-equivalent checks locally.
-5. Open a PR from `release/0.1.1` to `master` and wait for required checks and review.
+4. Review the release candidate on the release branch.
+5. Run the full CI-equivalent checks locally.
+6. Open a PR from `release/0.1.1` to `master` and wait for required checks and review.
 6. Create the signed release tag only after the PR is merged and the user has approved the tag.
 7. Synchronize `dev` with the released state through a separate PR.
 
