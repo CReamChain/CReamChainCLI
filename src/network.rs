@@ -57,7 +57,7 @@ pub enum NetResponse {
         peers: usize,
     },
     Chain {
-        manifest: crate::manifest::NetworkManifest,
+        manifest: Box<crate::manifest::NetworkManifest>,
         revocations: crate::auth::RevocationList,
         chain_height: u64,
         tip_hash: String,
@@ -286,7 +286,7 @@ fn chain_page(
         ));
     };
     let empty_page = NetResponse::Chain {
-        manifest: state.manifest.clone(),
+        manifest: Box::new(state.manifest.clone()),
         revocations: state.revocations.clone(),
         chain_height: tip.header.index,
         tip_hash: tip.hash.clone(),
@@ -659,7 +659,7 @@ pub(crate) fn chain_response_from_state(
     let (blocks, next_start) = chain_page(&state, start, limit)?;
     let tip = state.chain.last().expect("validated chain is non-empty");
     Ok(NetResponse::Chain {
-        manifest: state.manifest,
+        manifest: Box::new(state.manifest),
         revocations: state.revocations,
         chain_height: tip.header.index,
         tip_hash: tip.hash.clone(),
@@ -709,9 +709,6 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
             "id/from/to must not be empty".into(),
         ));
     }
-    tx.verify_signature().map_err(|error| {
-        CommandError::InvalidInput(format!("invalid transaction signature: {error}"))
-    })?;
     storage::validate_mempool_limits(std::slice::from_ref(&tx))
         .map_err(CommandError::InvalidInput)?;
     let _lock = storage::StateLock::acquire(data_dir)?;
@@ -728,6 +725,7 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
             tx.id
         )));
     }
+    state.validate_pending_addition(&tx)?;
     let id = tx.id.clone();
     storage::validate_mempool_addition(&state.mempool, &tx).map_err(CommandError::InvalidInput)?;
     state.mempool.push(tx);
@@ -937,7 +935,7 @@ pub(crate) fn collect_chain_pages(
     let revocations = revocations
         .ok_or_else(|| CommandError::InvalidInput("peer returned no revocation state".into()))?;
     Ok(ChainSnapshot {
-        manifest,
+        manifest: *manifest,
         revocations,
         blocks,
     })
@@ -985,22 +983,8 @@ pub fn cmd_sync(
             "peer revocation list omits or changes an existing revocation".into(),
         ));
     }
-    let remote = crate::chain::Blockchain::from_blocks_authorized(
-        manifest.trusted_ca_id.clone(),
-        manifest.trusted_ca_public_key.clone(),
-        manifest.network_id.clone(),
-        manifest.chain_id.clone(),
-        blocks,
-        &revocations,
-    )?;
-    manifest
-        .validate_genesis(
-            remote
-                .blocks()
-                .first()
-                .expect("validated chain is non-empty"),
-        )
-        .map_err(CommandError::InvalidInput)?;
+    let remote = crate::chain::Blockchain::from_manifest(&manifest, blocks)?;
+    remote.validate_authorized(&revocations)?;
     if remote.height() <= local.height() {
         if remote.height() == local.height() && !chain_extends(local.blocks(), remote.blocks()) {
             return Err(CommandError::InvalidInput(
@@ -1159,26 +1143,26 @@ mod tests {
         network_id: &str,
         chain_id: &str,
     ) {
-        commands::cmd_init(
-            dir,
-            InitArgs {
-                trusted_ca_id: "local-ca".into(),
-                trusted_ca_public_key: None,
-                trusted_ca_public_key_file: None,
-                node_certificate_file: None,
-                revocation_list_file: None,
-                provision_local_ca: true,
-                node_id: node_id.into(),
-                role: NodeRole::AuthorizedValidator,
-                cert_serial: serial.into(),
-                cert_not_before: 0,
-                cert_not_after: u64::MAX,
-                timestamp: 100,
-                network_id: network_id.into(),
-                chain_id: chain_id.into(),
-            },
-        )
-        .unwrap();
+        commands::cmd_init(dir, validator_args(node_id, serial, network_id, chain_id)).unwrap();
+    }
+
+    fn validator_args(node_id: &str, serial: &str, network_id: &str, chain_id: &str) -> InitArgs {
+        InitArgs {
+            trusted_ca_id: "local-ca".into(),
+            trusted_ca_public_key: None,
+            trusted_ca_public_key_file: None,
+            node_certificate_file: None,
+            revocation_list_file: None,
+            provision_local_ca: true,
+            node_id: node_id.into(),
+            role: NodeRole::AuthorizedValidator,
+            cert_serial: serial.into(),
+            cert_not_before: 0,
+            cert_not_after: u64::MAX,
+            timestamp: 100,
+            network_id: network_id.into(),
+            chain_id: chain_id.into(),
+        }
     }
 
     #[test]
@@ -1223,7 +1207,7 @@ mod tests {
             "x".repeat(MAX_JSON_LINE_BYTES),
         )];
         let response = NetResponse::Chain {
-            manifest,
+            manifest: Box::new(manifest),
             revocations: crate::auth::RevocationList::new(),
             chain_height: 0,
             tip_hash: block.hash.clone(),
@@ -1594,6 +1578,71 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir_a);
         let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn account_devnet_sync_replays_balances_and_removes_stale_pending_transfer() {
+        let source = temp_dir("account-source");
+        let target = temp_dir("account-target");
+        seed_shared_ca(&source, &target);
+        let sender_key = crate::crypto::generate_signing_key().unwrap();
+        let recipient_key = crate::crypto::generate_signing_key().unwrap();
+        let sender = crate::crypto::verifying_key_to_hex(&sender_key.verifying_key());
+        let recipient = crate::crypto::verifying_key_to_hex(&recipient_key.verifying_key());
+        let allocations = source.join("allocations.json");
+        fs::write(
+            &allocations,
+            serde_json::to_vec(&[crate::Allocation {
+                account: sender.clone(),
+                amount: 100,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        for (dir, id) in [(&source, "source"), (&target, "target")] {
+            commands::cmd_init_with_allocations(
+                dir,
+                validator_args(id, id, "account-test", "transfers"),
+                Some(&allocations),
+            )
+            .unwrap();
+        }
+        let manifest = storage::load_state(&source).unwrap().manifest;
+        for (dir, id) in [(&source, "confirmed"), (&target, "stale")] {
+            let mut tx = Transaction::new(id, "", &recipient, 25, 1, "");
+            tx.sign_transfer(&manifest, &sender_key);
+            submit_tx_internal(dir, tx).unwrap();
+        }
+        commands::cmd_propose_block(&source, 150, 0, false, None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let source_dir = source.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(&source_dir, stream).unwrap();
+        });
+        commands::cmd_sync(&target, &address, &PeerTransport::Plaintext, None).unwrap();
+        server.join().unwrap();
+        let synced = storage::load_state(&target).unwrap();
+        assert!(synced.mempool.is_empty());
+        assert_eq!(synced.chain, storage::load_state(&source).unwrap().chain);
+        let chain = synced.blockchain().unwrap();
+        assert_eq!(
+            chain.account(&sender),
+            Some(crate::Account {
+                balance: 75,
+                last_nonce: 1
+            })
+        );
+        assert_eq!(
+            chain.account(&recipient),
+            Some(crate::Account {
+                balance: 25,
+                last_nonce: 0
+            })
+        );
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(target);
     }
 
     #[test]

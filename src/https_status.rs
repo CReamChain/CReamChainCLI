@@ -232,17 +232,9 @@ fn verify_snapshot(
             &manifest.chain_id,
         )
         .map_err(http_error)?;
-    let chain = Blockchain::from_blocks_authorized(
-        &manifest.trusted_ca_id,
-        &manifest.trusted_ca_public_key,
-        &manifest.network_id,
-        &manifest.chain_id,
-        snapshot.blocks,
-        &snapshot.revocations,
-    )
-    .map_err(http_error)?;
-    manifest
-        .validate_genesis(&chain.blocks()[0])
+    let chain = Blockchain::from_manifest(manifest, snapshot.blocks).map_err(http_error)?;
+    chain
+        .validate_authorized(&snapshot.revocations)
         .map_err(http_error)?;
     Ok(VerifiedChain {
         chain,

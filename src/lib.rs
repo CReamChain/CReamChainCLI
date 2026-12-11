@@ -1,4 +1,6 @@
+mod accounts;
 pub mod auth;
+pub use accounts::{Account, Allocation};
 pub mod chain;
 pub mod commands;
 pub mod crypto;
