@@ -86,4 +86,16 @@ if [[ -n "$SYNC_PEER" ]]; then
 fi
 
 echo "[entrypoint] starting serve on $LISTEN_ADDR"
-exec creamchain-cli --data-dir "$DATA_DIR" serve --listen "$LISTEN_ADDR" "${tls_args[@]}"
+if [[ -z "${HTTPS_STATUS_LISTEN:-}" ]]; then
+  exec creamchain-cli --data-dir "$DATA_DIR" serve --listen "$LISTEN_ADDR" "${tls_args[@]}"
+fi
+
+creamchain-cli --data-dir "$DATA_DIR" serve --listen "$LISTEN_ADDR" "${tls_args[@]}" &
+node_pid=$!
+creamchain-cli --data-dir "$DATA_DIR" serve-status --listen "$HTTPS_STATUS_LISTEN" \
+  --tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_RUNTIME" &
+status_pid=$!
+trap 'kill "$node_pid" "$status_pid" 2>/dev/null || true' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+wait -n "$node_pid" "$status_pid"

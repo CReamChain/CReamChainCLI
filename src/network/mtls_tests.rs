@@ -181,6 +181,140 @@ fn mtls_loopback_accepts_trusted_peer_and_rejects_bad_credentials() {
 
 #[test]
 #[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn https_status_accepts_clients_without_a_certificate_and_verifies_server_identity() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.root("foreign");
+    fixtures.issue("server", "serverAuth", "1");
+    let path = |name| fixtures.0.join(name);
+    let data = path("node");
+    tests::init_validator(&data, "status-node", "status-cert");
+    let config = tls::https_server_config(&path("server.pem"), &path("server.key")).unwrap();
+
+    let with_status_server = |name, ca, page: Option<(usize, usize)>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Arc::clone(&config);
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+            )
+        });
+        let response = match page {
+            Some((start, limit)) => {
+                crate::https_status::fetch_blocks(address, name, &path(ca), start, limit)
+            }
+            None => crate::https_status::fetch(address, name, &path(ca)),
+        };
+        (response, worker.join().unwrap())
+    };
+
+    let (response, server) = with_status_server("server.test", "trusted.pem", None);
+    server.unwrap();
+    assert!(
+        matches!(response.unwrap(), NetResponse::Status { node_id, height: 0, .. } if node_id == "status-node")
+    );
+    assert!(
+        with_status_server("wrong.test", "trusted.pem", None)
+            .0
+            .is_err()
+    );
+    assert!(
+        with_status_server("server.test", "foreign.pem", None)
+            .0
+            .is_err()
+    );
+
+    let fetch_verified = |manifest: &crate::NetworkManifest| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Arc::clone(&config);
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        });
+        let chain = crate::https_status::fetch_verified_chain(
+            address,
+            "server.test",
+            &path("trusted.pem"),
+            manifest,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        chain
+    };
+    let initial = crate::load_state(&data).unwrap();
+    let genesis = fetch_verified(&initial.manifest);
+    let profile = path("wallet-profile");
+    genesis.save_checkpoint(&profile).unwrap();
+    crate::commands::cmd_propose_block(&data, 150, 0, true, None).unwrap();
+    let extended = fetch_verified(&initial.manifest);
+    assert_eq!(extended.chain().height(), 1);
+    extended.save_checkpoint(&profile).unwrap();
+    assert!(
+        genesis
+            .save_checkpoint(&profile)
+            .unwrap_err()
+            .contains("shorter or divergent")
+    );
+    extended.save_checkpoint(&profile).unwrap();
+    assert!(extended.check_update_from(&genesis).is_ok());
+    assert!(
+        genesis
+            .check_update_from(&extended)
+            .unwrap_err()
+            .contains("shorter or divergent")
+    );
+
+    let (first, server) = with_status_server("server.test", "trusted.pem", Some((0, 1)));
+    server.unwrap();
+    let NetResponse::Chain {
+        blocks,
+        chain_height: 1,
+        next_start: Some(1),
+        tip_hash,
+        ..
+    } = first.unwrap()
+    else {
+        panic!("expected the first page with a continuation cursor");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].header.index, 0);
+    let (last, server) = with_status_server("server.test", "trusted.pem", Some((1, 1)));
+    server.unwrap();
+    let NetResponse::Chain {
+        blocks,
+        chain_height: 1,
+        next_start: None,
+        ..
+    } = last.unwrap()
+    else {
+        panic!("expected the final page");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, tip_hash);
+
+    for (page, expected) in [((0, 0), "400"), ((2, 1), "404")] {
+        let (response, server) = with_status_server("server.test", "trusted.pem", Some(page));
+        server.unwrap();
+        assert!(response.unwrap_err().to_string().contains(expected));
+    }
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
 fn mtls_ca_refresh_persists_signed_list_and_fails_closed() {
     let fixtures = Fixtures::new();
     fixtures.root("trusted");

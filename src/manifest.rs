@@ -36,6 +36,12 @@ impl NetworkManifest {
         manifest
     }
 
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let manifest: Self = serde_json::from_str(json).map_err(|error| error.to_string())?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
     pub fn expected_genesis(&self) -> Block {
         let network_nonce = u64::from_str_radix(
             &sha256_hex(&canonical_payload(
