@@ -74,6 +74,7 @@ services:
       NODE_ID: node-3
       ROLE: observer
       LISTEN_ADDR: 0.0.0.0:7001
+      HTTPS_STATUS_LISTEN: 0.0.0.0:7443
       TRUSTED_CA_ID: local-ca
       NETWORK_ID: creamchain-local
       CHAIN_ID: creamchain-main
@@ -91,6 +92,7 @@ services:
       - ./provisioning/tls/node-3:/provisioning/tls/node-3:ro
     ports:
       - "7003:7001"
+      - "127.0.0.1:7443:7443"
     depends_on: [node1]
     networks: [creamnet]
 

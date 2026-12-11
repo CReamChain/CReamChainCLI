@@ -80,7 +80,7 @@ pub enum PeerTransport {
     Plaintext,
 }
 
-fn tls_server_name(
+pub(crate) fn tls_server_name(
     addr: &str,
     expected_name: Option<&str>,
 ) -> Result<ServerName<'static>, CommandError> {
@@ -172,7 +172,7 @@ fn serialize_json_line<T: Serialize>(value: &T, kind: &str) -> Result<Vec<u8>, C
     Ok(buffer.bytes)
 }
 
-fn write_bounded(
+pub(crate) fn write_bounded(
     stream: &mut dyn tls::Transport,
     mut bytes: &[u8],
     deadline: Instant,
@@ -365,6 +365,7 @@ impl ConnectionRateLimiter {
 enum Service {
     Node(PathBuf),
     Ca(Arc<[u8]>),
+    HttpStatus(PathBuf),
 }
 
 type ClientJob = (
@@ -387,6 +388,12 @@ fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
             Ok((service, stream, config, slot_returner)) => {
                 let result = match service {
                     Service::Node(data_dir) => handle_client_transport(&data_dir, stream, config),
+                    Service::HttpStatus(data_dir) => crate::https_status::handle_client(
+                        &data_dir,
+                        stream,
+                        config.expect("HTTPS TLS config"),
+                        Instant::now() + NETWORK_TIMEOUT,
+                    ),
                     Service::Ca(response) => handle_ca_client(
                         stream,
                         config.expect("CA TLS config"),
@@ -420,6 +427,14 @@ pub fn serve(
     serve_service(Service::Node(data_dir.to_path_buf()), listen, config)
 }
 
+pub(crate) fn serve_https_status(
+    data_dir: &Path,
+    listen: &str,
+    config: Arc<rustls::ServerConfig>,
+) -> Result<String, CommandError> {
+    serve_service(Service::HttpStatus(data_dir.to_path_buf()), listen, config)
+}
+
 fn serve_service(
     service: Service,
     listen: &str,
@@ -437,10 +452,11 @@ fn serve_service(
     }
     spawn_client_workers(receiver);
     let name = match &service {
-        Service::Node(_) => "node",
-        Service::Ca(_) => "CA service",
+        Service::Node(_) => "mTLS node",
+        Service::Ca(_) => "mTLS CA service",
+        Service::HttpStatus(_) => "HTTPS status",
     };
-    println!("CReamChain mTLS {name} listening on {listen}");
+    println!("CReamChain {name} listening on {listen}");
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -607,25 +623,29 @@ fn handle_client_transport(
     Ok(())
 }
 
+pub(crate) fn node_status(data_dir: &Path) -> NetResponse {
+    match storage::load_state(data_dir) {
+        Ok(state) => {
+            let tip = state.chain.last().expect("validated chain is non-empty");
+            NetResponse::Status {
+                node_id: state.node.node_id,
+                role: format!("{:?}", state.node.role),
+                height: tip.header.index,
+                tip_hash: tip.hash.clone(),
+                mempool: state.mempool.len(),
+                peers: state.peers.len(),
+            }
+        }
+        Err(error) => NetResponse::Error {
+            message: error.to_string(),
+        },
+    }
+}
+
 fn handle_request(data_dir: &Path, req: NetRequest) -> NetResponse {
     match req {
         NetRequest::Ping => NetResponse::Pong,
-        NetRequest::Status => match storage::load_state(data_dir).and_then(|s| {
-            let c = s.blockchain()?;
-            Ok((s, c))
-        }) {
-            Ok((s, c)) => NetResponse::Status {
-                node_id: s.node.node_id,
-                role: format!("{:?}", s.node.role),
-                height: c.height(),
-                tip_hash: c.tip().hash.clone(),
-                mempool: s.mempool.len(),
-                peers: s.peers.len(),
-            },
-            Err(e) => NetResponse::Error {
-                message: e.to_string(),
-            },
-        },
+        NetRequest::Status => node_status(data_dir),
         NetRequest::GetChain { start, limit } => match storage::load_state(data_dir) {
             Ok(state) => match chain_page(&state, start, limit) {
                 Ok((blocks, next_start)) => NetResponse::Chain {

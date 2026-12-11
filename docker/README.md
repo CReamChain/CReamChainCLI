@@ -33,6 +33,7 @@ Nodes/ports:
 - `node1` (validator): `localhost:7001`
 - `node2` (validator): `localhost:7002`
 - `node3` (observer):  `localhost:7003`
+- Observer HTTPS status: `https://node3:7443/v1/status`, published only on host `127.0.0.1`. Connect to that address with TLS server name `node3` and trust `provisioning/tls/ca.pem`. This read-only listener uses TLS 1.3 and accepts clients without a certificate. The node-to-node port uses mTLS.
 
 ## Useful commands (separate terminal)
 

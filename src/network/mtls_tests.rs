@@ -181,6 +181,45 @@ fn mtls_loopback_accepts_trusted_peer_and_rejects_bad_credentials() {
 
 #[test]
 #[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn https_status_accepts_clients_without_a_certificate_and_verifies_server_identity() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.root("foreign");
+    fixtures.issue("server", "serverAuth", "1");
+    let path = |name| fixtures.0.join(name);
+    let data = path("node");
+    tests::init_validator(&data, "status-node", "status-cert");
+    let config = tls::https_server_config(&path("server.pem"), &path("server.key")).unwrap();
+
+    let fetch = |name, ca| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Arc::clone(&config);
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+            )
+        });
+        let response = crate::https_status::fetch(address, name, &path(ca));
+        (response, worker.join().unwrap())
+    };
+
+    let (response, server) = fetch("server.test", "trusted.pem");
+    server.unwrap();
+    assert!(
+        matches!(response.unwrap(), NetResponse::Status { node_id, height: 0, .. } if node_id == "status-node")
+    );
+    assert!(fetch("wrong.test", "trusted.pem").0.is_err());
+    assert!(fetch("server.test", "foreign.pem").0.is_err());
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
 fn mtls_ca_refresh_persists_signed_list_and_fails_closed() {
     let fixtures = Fixtures::new();
     fixtures.root("trusted");
