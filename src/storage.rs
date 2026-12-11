@@ -284,9 +284,13 @@ pub(crate) fn save_state_unlocked(data_dir: &Path, state: &NodeState) -> Result<
             "state file exceeds configured byte limit".into(),
         ));
     }
-    let path = state_path(data_dir);
+    write_atomically(&state_path(data_dir), &raw)?;
+    Ok(())
+}
+
+pub(crate) fn write_atomically(path: &Path, raw: &[u8]) -> std::io::Result<()> {
     let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = data_dir.join(format!("state.{}.{}.tmp", std::process::id(), id));
+    let temp_path = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -296,9 +300,10 @@ pub(crate) fn save_state_unlocked(data_dir: &Path, state: &NodeState) -> Result<
     }
     let mut file = options.open(&temp_path)?;
     let result = (|| {
-        file.write_all(&raw)?;
+        file.write_all(raw)?;
         file.sync_all()?;
-        fs::rename(&temp_path, &path)?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
         Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {

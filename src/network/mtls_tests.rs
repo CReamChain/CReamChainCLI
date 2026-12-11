@@ -230,7 +230,54 @@ fn https_status_accepts_clients_without_a_certificate_and_verifies_server_identi
             .is_err()
     );
 
+    let fetch_verified = |manifest: &crate::NetworkManifest| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Arc::clone(&config);
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        });
+        let chain = crate::https_status::fetch_verified_chain(
+            address,
+            "server.test",
+            &path("trusted.pem"),
+            manifest,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        chain
+    };
+    let initial = crate::load_state(&data).unwrap();
+    let genesis = fetch_verified(&initial.manifest);
+    let profile = path("wallet-profile");
+    genesis.save_checkpoint(&profile).unwrap();
     crate::commands::cmd_propose_block(&data, 150, 0, true, None).unwrap();
+    let extended = fetch_verified(&initial.manifest);
+    assert_eq!(extended.chain().height(), 1);
+    extended.save_checkpoint(&profile).unwrap();
+    assert!(
+        genesis
+            .save_checkpoint(&profile)
+            .unwrap_err()
+            .contains("shorter or divergent")
+    );
+    extended.save_checkpoint(&profile).unwrap();
+    assert!(extended.check_update_from(&genesis).is_ok());
+    assert!(
+        genesis
+            .check_update_from(&extended)
+            .unwrap_err()
+            .contains("shorter or divergent")
+    );
+
     let (first, server) = with_status_server("server.test", "trusted.pem", Some((0, 1)));
     server.unwrap();
     let NetResponse::Chain {

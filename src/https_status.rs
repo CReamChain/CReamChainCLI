@@ -1,6 +1,9 @@
 use crate::commands::CommandError;
 use crate::network::{self, NetResponse};
 use crate::tls;
+use crate::{Blockchain, NetworkManifest};
+
+mod checkpoint;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -153,6 +156,101 @@ pub fn fetch_blocks(
     }
 }
 
+#[derive(Debug)]
+pub struct VerifiedChain {
+    chain: Blockchain,
+    manifest: NetworkManifest,
+    revocations: crate::RevocationList,
+}
+
+impl VerifiedChain {
+    pub fn chain(&self) -> &Blockchain {
+        &self.chain
+    }
+
+    pub fn manifest(&self) -> &NetworkManifest {
+        &self.manifest
+    }
+
+    /// Require the update to preserve the previously verified history and revocations.
+    pub fn check_update_from(&self, previous: &Self) -> Result<(), String> {
+        if self.manifest != previous.manifest {
+            return Err("Devnet manifest changed during this Wallet session.".into());
+        }
+        if !network::chain_extends(previous.chain.blocks(), self.chain.blocks()) {
+            return Err("The observer returned a shorter or divergent chain.".into());
+        }
+        if !self.revocations.is_successor_of(&previous.revocations) {
+            return Err(
+                "The observer's revocation list conflicts with the previously verified list."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Verify the observer's complete snapshot against a separately trusted manifest.
+pub fn fetch_verified_chain(
+    address: SocketAddr,
+    server_name: &str,
+    ca: &Path,
+    trusted_manifest: &NetworkManifest,
+) -> Result<VerifiedChain, CommandError> {
+    trusted_manifest.validate().map_err(http_error)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let snapshot = network::collect_chain_pages(|start| {
+        if Instant::now() >= deadline {
+            return Err(http_error("chain download timed out"));
+        }
+        fetch_blocks(
+            address,
+            server_name,
+            ca,
+            start,
+            crate::limits::MAX_BLOCKS_PER_CHAIN_PAGE,
+        )
+    })?;
+    verify_snapshot(trusted_manifest, snapshot)
+}
+
+fn verify_snapshot(
+    manifest: &NetworkManifest,
+    snapshot: network::ChainSnapshot,
+) -> Result<VerifiedChain, CommandError> {
+    if &snapshot.manifest != manifest {
+        return Err(http_error(
+            "observer manifest does not match the trusted devnet manifest",
+        ));
+    }
+    snapshot
+        .revocations
+        .verify(
+            &manifest.trusted_ca_id,
+            &manifest.trusted_ca_public_key,
+            &manifest.network_id,
+            &manifest.chain_id,
+        )
+        .map_err(http_error)?;
+    let chain = Blockchain::from_blocks_authorized(
+        &manifest.trusted_ca_id,
+        &manifest.trusted_ca_public_key,
+        &manifest.network_id,
+        &manifest.chain_id,
+        snapshot.blocks,
+        &snapshot.revocations,
+    )
+    .map_err(http_error)?;
+    manifest
+        .validate_genesis(&chain.blocks()[0])
+        .map_err(http_error)?;
+    Ok(VerifiedChain {
+        chain,
+        manifest: manifest.clone(),
+        revocations: snapshot.revocations,
+    })
+}
+
 fn fetch_response(
     address: SocketAddr,
     server_name: &str,
@@ -214,4 +312,146 @@ fn read_headers(reader: &mut impl BufRead) -> io::Result<String> {
 
 fn http_error(error: impl std::fmt::Display) -> CommandError {
     CommandError::InvalidInput(format!("HTTPS read API: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{generate_signing_key, verifying_key_to_hex};
+    use crate::{Block, RevocationList};
+
+    #[test]
+    fn verified_chain_update_rejects_revocation_rollback_at_same_height() {
+        let key = generate_signing_key().unwrap();
+        let manifest = NetworkManifest::new("test-ca", verifying_key_to_hex(&key.verifying_key()));
+        let mut initial = RevocationList::new();
+        let sign = |list: &mut RevocationList| {
+            list.sign(
+                &manifest.trusted_ca_id,
+                &manifest.network_id,
+                &manifest.chain_id,
+                &key,
+            );
+        };
+        sign(&mut initial);
+        let mut newer = initial.clone();
+        newer
+            .revoke(crate::RevocationRecord {
+                serial: "retired-validator".into(),
+                revoked_at: 1,
+                effective_at_height: 1,
+                reason: "retired".into(),
+            })
+            .unwrap();
+        sign(&mut newer);
+        let verified = |revocations| {
+            verify_snapshot(
+                &manifest,
+                network::ChainSnapshot {
+                    manifest: manifest.clone(),
+                    revocations,
+                    blocks: vec![manifest.expected_genesis()],
+                },
+            )
+            .unwrap()
+        };
+        let previous = verified(initial);
+        let updated = verified(newer);
+        let profile = std::env::temp_dir().join(format!(
+            "creamchain-wallet-checkpoint-{}-{}",
+            std::process::id(),
+            manifest.trusted_ca_public_key
+        ));
+        previous.save_checkpoint(&profile).unwrap();
+        updated.save_checkpoint(&profile).unwrap();
+        assert!(
+            previous
+                .save_checkpoint(&profile)
+                .unwrap_err()
+                .contains("conflicts with the saved list")
+        );
+        let path = profile.join("devnet-checkpoint.json");
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"invalid checkpoint").unwrap();
+        assert!(
+            updated
+                .save_checkpoint(&profile)
+                .unwrap_err()
+                .contains("Invalid checkpoint")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid checkpoint");
+        std::fs::write(&path, saved).unwrap();
+        updated.save_checkpoint(&profile).unwrap();
+        std::fs::remove_dir_all(profile).unwrap();
+        assert!(updated.check_update_from(&previous).is_ok());
+        assert!(updated.check_update_from(&updated).is_ok());
+        assert!(
+            previous
+                .check_update_from(&updated)
+                .unwrap_err()
+                .contains("revocation list")
+        );
+    }
+
+    #[test]
+    fn verifies_snapshot_using_local_manifest() {
+        let key = generate_signing_key().unwrap();
+        let manifest = NetworkManifest::new("test-ca", verifying_key_to_hex(&key.verifying_key()));
+        let mut revocations = RevocationList::new();
+        revocations.sign(
+            &manifest.trusted_ca_id,
+            &manifest.network_id,
+            &manifest.chain_id,
+            &key,
+        );
+        let genesis = manifest.expected_genesis();
+        let snapshot = |reported_manifest, revocations, block: Block| network::ChainSnapshot {
+            manifest: reported_manifest,
+            revocations,
+            blocks: vec![block],
+        };
+        assert!(
+            verify_snapshot(
+                &manifest,
+                snapshot(manifest.clone(), revocations.clone(), genesis.clone())
+            )
+            .is_ok()
+        );
+
+        let mut foreign = manifest.clone();
+        foreign.trusted_ca_id = "foreign-ca".into();
+        assert!(
+            verify_snapshot(
+                &manifest,
+                snapshot(foreign, revocations.clone(), genesis.clone())
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("does not match the trusted devnet manifest")
+        );
+
+        let mut invalid_revocations = revocations.clone();
+        invalid_revocations.sequence += 1;
+        assert!(
+            verify_snapshot(
+                &manifest,
+                snapshot(manifest.clone(), invalid_revocations, genesis)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("invalid revocation list signature")
+        );
+
+        let mut other = manifest.clone();
+        other.genesis_timestamp += 1;
+        assert!(
+            verify_snapshot(
+                &manifest,
+                snapshot(manifest.clone(), revocations, other.expected_genesis())
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("genesis does not match network manifest")
+        );
+    }
 }

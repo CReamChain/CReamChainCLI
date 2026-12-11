@@ -314,7 +314,7 @@ fn chain_page(
     Ok((blocks, next_start))
 }
 
-fn chain_extends(local: &[Block], remote: &[Block]) -> bool {
+pub(crate) fn chain_extends(local: &[Block], remote: &[Block]) -> bool {
     remote.len() >= local.len()
         && local
             .iter()
@@ -841,12 +841,15 @@ pub fn cmd_peers_list(data_dir: &Path) -> Result<String, CommandError> {
         .join("\n"))
 }
 
-pub fn cmd_sync(
-    data_dir: &Path,
-    peer: &str,
-    transport: &PeerTransport,
-    expected_name: Option<&str>,
-) -> Result<String, CommandError> {
+pub(crate) struct ChainSnapshot {
+    pub manifest: crate::NetworkManifest,
+    pub revocations: crate::RevocationList,
+    pub blocks: Vec<Block>,
+}
+
+pub(crate) fn collect_chain_pages(
+    mut fetch: impl FnMut(usize) -> Result<NetResponse, CommandError>,
+) -> Result<ChainSnapshot, CommandError> {
     let mut start = 0usize;
     let mut manifest = None;
     let mut revocations = None;
@@ -855,15 +858,7 @@ pub fn cmd_sync(
     let mut blocks = Vec::new();
     let mut chain_bytes = 2;
     loop {
-        let response = send_request(
-            peer,
-            &NetRequest::GetChain {
-                start,
-                limit: MAX_BLOCKS_PER_CHAIN_PAGE,
-            },
-            transport,
-            expected_name,
-        )?;
+        let response = fetch(start)?;
         let NetResponse::Chain {
             manifest: page_manifest,
             revocations: page_revocations,
@@ -874,9 +869,9 @@ pub fn cmd_sync(
             next_start,
         } = response
         else {
-            return Err(CommandError::InvalidInput(format!(
-                "unexpected response from {peer}"
-            )));
+            return Err(CommandError::InvalidInput(
+                "unexpected chain response".into(),
+            ));
         };
         if page_start != start || page_blocks.is_empty() {
             return Err(CommandError::InvalidInput(
@@ -941,6 +936,34 @@ pub fn cmd_sync(
         manifest.ok_or_else(|| CommandError::InvalidInput("peer returned no chain".into()))?;
     let revocations = revocations
         .ok_or_else(|| CommandError::InvalidInput("peer returned no revocation state".into()))?;
+    Ok(ChainSnapshot {
+        manifest,
+        revocations,
+        blocks,
+    })
+}
+
+pub fn cmd_sync(
+    data_dir: &Path,
+    peer: &str,
+    transport: &PeerTransport,
+    expected_name: Option<&str>,
+) -> Result<String, CommandError> {
+    let ChainSnapshot {
+        manifest,
+        revocations,
+        blocks,
+    } = collect_chain_pages(|start| {
+        send_request(
+            peer,
+            &NetRequest::GetChain {
+                start,
+                limit: MAX_BLOCKS_PER_CHAIN_PAGE,
+            },
+            transport,
+            expected_name,
+        )
+    })?;
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
     if state.manifest != manifest {
