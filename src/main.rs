@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[command(
     name = "creamchain-cli",
     version,
-    about = "CReamChainCLI node (MVP scaffold)"
+    about = "CReamChain node and command-line interface"
 )]
 struct Cli {
     /// Path to node data directory (stores state.json)

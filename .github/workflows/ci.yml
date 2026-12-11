@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [master, dev, 'release/**']
+  pull_request:
+    branches: [master, dev, 'release/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check whitespace in changed lines
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE:-$PUSH_BEFORE}"
+          if [[ "$base" =~ ^0+$ ]]; then
+            base=$(git rev-parse HEAD^ 2>/dev/null) || base=$(git hash-object -t tree -w /dev/null)
+          fi
+          git diff --check "$base" HEAD --
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.93.0 fmt --all -- --check
+      - run: cargo +1.93.0 test --locked
+      - run: cargo +1.93.0 clippy --all-targets --all-features --locked -- -D warnings
+  mtls:
+    name: mTLS integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.93.0 --profile minimal
+      - run: openssl version
+      - run: cargo +1.93.0 test --locked -- --ignored
