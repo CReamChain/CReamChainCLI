@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security reporting policy
+    url: https://github.com/CReamChain/CReamChainCLI/security/policy
+    about: For vulnerabilities, follow the private reporting process. Do not open a public issue.
