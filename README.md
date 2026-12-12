@@ -8,9 +8,16 @@
 
 **CReamChainCLI** - ядро ноды и CLI для проекта **CReamChain**, полуконтролируемой блокчейн-сети на Rust. Право подписывать блоки получают только ноды с сертификатом, выданным внутренним application CA. Транспорт между нодами защищён обязательным mutual TLS 1.3.
 
-Репозиторий не является кошельком и не реализует пользовательский UI. Будущий **CReamWallet** будет отдельной оболочкой над ядром.
+Репозиторий не содержит пользовательский UI. **CReamWallet** - отдельный клиент, использующий account state и HTTPS API ядра.
 
-### Возможности MVP 0.1.1
+### Возможности MVP 0.1.2
+
+- manifest v2 закрепляет genesis allocations;
+- account state воспроизводит подтверждённые балансы и nonce;
+- подписи переводов привязаны к сети и genesis; проверки применяются при отправке, создании блока и replay истории;
+- валидатор может отдельно включить HTTPS-приём переводов; observer API остаётся только для чтения.
+
+### Фундамент версии 0.1.1
 
 - deterministic genesis и versioned `NetworkManifest` с pinned network/chain identity;
 - Ed25519-подписи блоков, сертификатов CA и транзакций;
@@ -22,18 +29,18 @@
 - атомарное сохранение state и межпроцессная сериализация изменений;
 - ручное обновление подписанного CRL через внешний `ca-serve`.
 
-### Что не входит в MVP
+### Ограничения MVP
 
 - PoW, PoS, proposer schedule, fork choice и consensus finality;
 - автоматическое доказательство свежести CRL и автоматическая ротация сертификатов;
-- account balances, переводы, nonce/replay semantics, комиссии и эмиссия;
+- комиссии, награды за блоки и эмиссия после genesis;
 - защита от распределённых DDoS-атак на уровне инфраструктуры;
 - production provisioning utility для CA и автоматическое управление секретами.
 
 Архитектурные решения и ограничения хранятся в локальном Obsidian vault [CryptoBrief](../CryptoBrief/). Ссылки на основные документы:
 
 - [Архитектура CReamChainCLI](../CryptoBrief/02-Архитектура/Архитектура%20CReamChainCLI%20(черновик).md)
-- [Модель счетов 0.1.1](../CryptoBrief/02-Архитектура/Модель%20счетов%20и%20правила%20транзакций%200.1.1.md)
+- [Модель счетов и правила переводов](../CryptoBrief/02-Архитектура/Модель%20счетов%20и%20правила%20транзакций%200.1.1.md)
 - [Security review](../CryptoBrief/05-Безопасность/Security%20review%20CReamChainCLI%20—%20network%20MVP.md)
 
 ### Быстрый старт
@@ -89,9 +96,10 @@ docker compose up --build
 
 - `master` - стабильная опубликованная линия.
 - `dev` - интеграционная линия следующей версии.
-- `release/0.1.1` - стабилизация релиза.
-- `fix/0.1.1-*` - исправления для maintenance-линии 0.1.1.
-- Новая задача создаётся отдельной веткой от актуального `dev` или `release/0.1.1`.
+- `release-0.1.2` - стабилизация релиза 0.1.2 от опубликованного `master`.
+- `fix/0.1.2-*` - исправления линии 0.1.2 после выпуска.
+- `release/0.1.1` и `fix/0.1.1-*` сохраняют предыдущую maintenance-линию.
+- Новая задача создаётся отдельной веткой от актуального `dev` или соответствующей release-ветки.
 - Изменения проходят Pull Request и обязательный CI до merge.
 
 Ветки `master` и `dev` должны быть защищены branch protection на GitHub: required CI, review и запрет прямого push.
@@ -100,9 +108,16 @@ docker compose up --build
 
 **CReamChainCLI** is the Rust node core and CLI for **CReamChain**, a semi-controlled blockchain network. Only nodes with certificates issued by the internal application CA may sign blocks. Node-to-node transport uses mandatory mutual TLS 1.3.
 
-This repository is not a wallet and does not provide a user interface. **CReamWallet** will be a separate UI wrapper around the node core.
+This repository does not provide a user interface. **CReamWallet** is a separate client that uses the core account state and HTTPS API.
 
-### MVP 0.1.1 capabilities
+### MVP 0.1.2 capabilities
+
+- manifest v2 commits genesis allocations;
+- account-state replay derives confirmed balances and nonces;
+- transfer signatures bind network identity and genesis and are verified on submission, block admission, and history replay;
+- validators can opt in to HTTPS transfer submission while observer APIs remain read-only.
+
+### 0.1.1 foundation
 
 - deterministic genesis and a versioned `NetworkManifest` with pinned network and chain identity;
 - Ed25519 signatures for blocks, CA certificates, and transactions;
@@ -114,11 +129,11 @@ This repository is not a wallet and does not provide a user interface. **CReamWa
 - atomic state persistence and inter-process write serialization;
 - manual signed CRL refresh through the external `ca-serve` service.
 
-### Out of scope for the MVP
+### MVP limits
 
 - PoW, PoS, proposer scheduling, fork choice, and consensus finality;
 - automatic CRL freshness proofs and automatic certificate rotation;
-- account balances, transfers, nonce/replay semantics, fees, and issuance;
+- fees, block rewards, and post-genesis issuance;
 - infrastructure-level protection against distributed DDoS attacks;
 - a production CA provisioning utility and automated secret management.
 
@@ -177,9 +192,10 @@ docker compose up --build
 
 - `master` is the stable published line.
 - `dev` is the integration line for the next version.
-- `release/0.1.1` is the release stabilization line.
-- `fix/0.1.1-*` contains maintenance fixes for the 0.1.1 line.
-- Create task branches from the current `dev` or `release/0.1.1`.
+- `release-0.1.2` is the stabilization line based on published `master`.
+- `fix/0.1.2-*` contains maintenance fixes for 0.1.2 after release.
+- `release/0.1.1` and `fix/0.1.1-*` remain the previous maintenance line.
+- Create task branches from the current `dev` or the corresponding release branch.
 - Use Pull Requests and required CI before merging.
 
 Protect `master` and `dev` with GitHub branch protection: required CI, review, and no direct pushes.
