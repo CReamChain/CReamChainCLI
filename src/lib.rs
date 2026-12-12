@@ -1,7 +1,10 @@
+mod accounts;
 pub mod auth;
+pub use accounts::{Account, Allocation, validate_account_address};
 pub mod chain;
 pub mod commands;
 pub mod crypto;
+pub mod https_status;
 pub mod limits;
 pub mod manifest;
 pub mod model;

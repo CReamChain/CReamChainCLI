@@ -37,26 +37,32 @@ pub struct NodeState {
 
 impl NodeState {
     pub fn blockchain(&self) -> Result<Blockchain, crate::model::ChainError> {
-        self.manifest
-            .validate()
-            .map_err(crate::model::ChainError::InvalidManifest)?;
-        let genesis = self
-            .chain
-            .first()
-            .ok_or(crate::model::ChainError::EmptyChain)?;
-        self.manifest
-            .validate_genesis(genesis)
-            .map_err(crate::model::ChainError::InvalidManifest)?;
-        Blockchain::from_blocks(
-            self.manifest.trusted_ca_id.clone(),
-            self.manifest.trusted_ca_public_key.clone(),
-            self.manifest.network_id.clone(),
-            self.manifest.chain_id.clone(),
-            self.chain.clone(),
-        )
+        Blockchain::from_manifest(&self.manifest, self.chain.clone())
+    }
+
+    pub(crate) fn validate_pending_addition(
+        &self,
+        tx: &Transaction,
+    ) -> Result<(), crate::ChainError> {
+        if self.manifest.allocations.is_none() {
+            return tx.verify_signature().map_err(|reason| {
+                crate::ChainError::InvalidTransactionSignature {
+                    id: tx.id.clone(),
+                    reason,
+                }
+            });
+        }
+        if self.mempool.iter().any(|pending| pending.from == tx.from) {
+            return Err(crate::ChainError::InvalidTransfer {
+                id: tx.id.clone(),
+                reason: "sender already has a pending transfer".into(),
+            });
+        }
+        self.blockchain()?.validate_pending(tx)
     }
 
     pub fn replace_chain(&mut self, chain: Blockchain) {
+        chain.revalidate_pending(&mut self.mempool);
         self.chain = chain.into_blocks();
     }
 }
@@ -210,10 +216,16 @@ pub(crate) fn load_state_unlocked(data_dir: &Path) -> Result<NodeState, StorageE
     chain
         .validate_authorized(&state.revocations)
         .map_err(StorageError::Chain)?;
+    let mut senders = std::collections::HashSet::new();
     for transaction in &state.mempool {
-        transaction.verify_signature().map_err(|error| {
-            StorageError::InvalidState(format!("invalid transaction signature: {error}"))
-        })?;
+        chain
+            .validate_pending(transaction)
+            .map_err(|error| StorageError::InvalidState(error.to_string()))?;
+        if state.manifest.allocations.is_some() && !senders.insert(&transaction.from) {
+            return Err(StorageError::InvalidState(
+                "multiple pending transfers from one sender".into(),
+            ));
+        }
     }
     let mut transaction_ids = std::collections::BTreeSet::new();
     if state
@@ -284,9 +296,13 @@ pub(crate) fn save_state_unlocked(data_dir: &Path, state: &NodeState) -> Result<
             "state file exceeds configured byte limit".into(),
         ));
     }
-    let path = state_path(data_dir);
+    write_atomically(&state_path(data_dir), &raw)?;
+    Ok(())
+}
+
+pub(crate) fn write_atomically(path: &Path, raw: &[u8]) -> std::io::Result<()> {
     let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = data_dir.join(format!("state.{}.{}.tmp", std::process::id(), id));
+    let temp_path = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -296,9 +312,10 @@ pub(crate) fn save_state_unlocked(data_dir: &Path, state: &NodeState) -> Result<
     }
     let mut file = options.open(&temp_path)?;
     let result = (|| {
-        file.write_all(&raw)?;
+        file.write_all(raw)?;
         file.sync_all()?;
-        fs::rename(&temp_path, &path)?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
         Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {
@@ -382,6 +399,20 @@ pub struct InitConfig {
 }
 
 pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, StorageError> {
+    init_state_with_allocations(data_dir, config, None)
+}
+
+pub(crate) fn init_state_with_allocations(
+    data_dir: &Path,
+    config: InitConfig,
+    allocations: Option<Vec<crate::Allocation>>,
+) -> Result<NodeState, StorageError> {
+    let mut manifest = NetworkManifest::new(&config.trusted_ca_id, "pending");
+    if let Some(allocations) = allocations {
+        manifest
+            .set_allocations(allocations)
+            .map_err(StorageError::InvalidState)?;
+    }
     let _lock = StateLock::acquire(data_dir)?;
     let path = state_path(data_dir);
     if path.exists() {
@@ -523,19 +554,12 @@ pub fn init_state(data_dir: &Path, config: InitConfig) -> Result<NodeState, Stor
         certificate,
     };
 
-    let mut manifest = NetworkManifest::new(config.trusted_ca_id, ca_public_key);
+    manifest.trusted_ca_public_key = ca_public_key;
     manifest.network_id = config.network_id;
     manifest.chain_id = config.chain_id;
-    manifest.genesis_hash = manifest.expected_genesis().hash;
-    manifest.validate().map_err(StorageError::InvalidState)?;
     let genesis = manifest.expected_genesis();
-    let chain = Blockchain::new(
-        manifest.trusted_ca_id.clone(),
-        manifest.trusted_ca_public_key.clone(),
-        manifest.network_id.clone(),
-        manifest.chain_id.clone(),
-        genesis,
-    )?;
+    manifest.genesis_hash = genesis.hash.clone();
+    let chain = Blockchain::from_manifest(&manifest, vec![genesis])?;
     revocations
         .verify(
             &manifest.trusted_ca_id,

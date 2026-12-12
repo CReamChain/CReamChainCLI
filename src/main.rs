@@ -52,6 +52,9 @@ enum Commands {
         network_id: String,
         #[arg(long, default_value = "creamchain-main")]
         chain_id: String,
+        /// Initialize an account-enabled chain with a JSON array of {account, amount} entries
+        #[arg(long)]
+        allocations_file: Option<PathBuf>,
     },
     /// Show node/chain status
     Status,
@@ -99,6 +102,18 @@ enum Commands {
         listen: String,
         #[command(flatten)]
         tls: TlsArgs,
+    },
+    /// Serve node status and paged blocks over HTTPS without client certificates
+    ServeStatus {
+        #[arg(long, default_value = "127.0.0.1:7443")]
+        listen: String,
+        #[arg(long)]
+        tls_cert: PathBuf,
+        #[arg(long)]
+        tls_key: PathBuf,
+        /// Enable signed transfer submission on an account-enabled validator
+        #[arg(long)]
+        accept_transfers: bool,
     },
     /// Serve a signed revocation list over mTLS (no signing key required)
     CaServe {
@@ -230,7 +245,8 @@ fn run(cli: Cli) -> Result<String, CommandError> {
             timestamp,
             network_id,
             chain_id,
-        } => commands::cmd_init(
+            allocations_file,
+        } => commands::cmd_init_with_allocations(
             &cli.data_dir,
             InitArgs {
                 trusted_ca_id,
@@ -248,6 +264,7 @@ fn run(cli: Cli) -> Result<String, CommandError> {
                 network_id,
                 chain_id,
             },
+            allocations_file.as_deref(),
         ),
         Commands::Status => commands::cmd_status(&cli.data_dir),
         Commands::SubmitTx {
@@ -289,6 +306,18 @@ fn run(cli: Cli) -> Result<String, CommandError> {
             let (ca, cert, key) = tls.paths()?;
             commands::cmd_serve(&cli.data_dir, &listen, ca, cert, key)
         }
+        Commands::ServeStatus {
+            listen,
+            tls_cert,
+            tls_key,
+            accept_transfers,
+        } => creamchain_cli::https_status::serve_api(
+            &cli.data_dir,
+            &listen,
+            &tls_cert,
+            &tls_key,
+            accept_transfers,
+        ),
         Commands::CaServe {
             listen,
             revocation_list_file,

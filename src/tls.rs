@@ -85,6 +85,21 @@ pub fn server_config(ca: &Path, cert: &Path, key: &Path) -> io::Result<Arc<Serve
     Ok(Arc::new(config))
 }
 
+pub(crate) fn https_server_config(cert: &Path, key: &Path) -> io::Result<Arc<ServerConfig>> {
+    let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_single_cert(load_certs(cert)?, load_key(key)?)
+        .map_err(invalid)?;
+    Ok(Arc::new(config))
+}
+
+pub(crate) fn https_client_config(ca: &Path) -> io::Result<Arc<ClientConfig>> {
+    let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(load_roots(ca)?)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 pub fn client_config(ca: &Path, cert: &Path, key: &Path) -> io::Result<Arc<ClientConfig>> {
     let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_root_certificates(load_roots(ca)?)

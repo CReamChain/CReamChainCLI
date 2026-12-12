@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands;
 use std::fs;
 use std::process::Command;
 
@@ -177,6 +178,296 @@ fn mtls_loopback_accepts_trusted_peer_and_rejects_bad_credentials() {
     assert!(result.is_err());
     let error = server_result.unwrap_err().to_string();
     assert!(error.contains("peer sent no certificates"), "{error}");
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn https_transfers_persist_and_are_included_in_a_block() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.issue("server", "serverAuth", "1");
+    let path = |name| fixtures.0.join(name);
+    let data = path("validator");
+    let key = crate::crypto::generate_signing_key().unwrap();
+    let sender = crate::crypto::verifying_key_to_hex(&key.verifying_key());
+    let recipient_key = crate::crypto::generate_signing_key().unwrap();
+    let recipient = crate::crypto::verifying_key_to_hex(&recipient_key.verifying_key());
+    fs::write(
+        path("allocations.json"),
+        serde_json::to_vec(&[crate::Allocation {
+            account: sender.clone(),
+            amount: 100,
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    commands::cmd_init_with_allocations(
+        &data,
+        tests::validator_args("validator", "validator-cert", "wallet-test", "transfers"),
+        Some(&path("allocations.json")),
+    )
+    .unwrap();
+    let state = storage::load_state(&data).unwrap();
+    let signed = |id, amount, manifest: &crate::NetworkManifest| {
+        let mut tx = Transaction::new(id, "", &recipient, amount, 1, "");
+        tx.sign_transfer(manifest, &key);
+        tx
+    };
+    let start_server = |enabled| {
+        let config = tls::https_server_config(&path("server.pem"), &path("server.key")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+                enabled,
+            )
+        });
+        (address, worker)
+    };
+    let submit = |tx: &Transaction, enabled| {
+        let (address, worker) = start_server(enabled);
+        let deadline = Instant::now() + NETWORK_TIMEOUT;
+        let mut stream = tls::client_stream(
+            TcpStream::connect(address).unwrap(),
+            tls::https_client_config(&path("trusted.pem")).unwrap(),
+            tls_server_name(&address.to_string(), Some("server.test")).unwrap(),
+            deadline,
+        )
+        .unwrap();
+        let body = serde_json::to_string(tx).unwrap();
+        let request = format!(
+            "POST /v1/transactions HTTP/1.1\r\nHost: server.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        write_bounded(&mut stream, request.as_bytes(), deadline).unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let mut response = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut response).unwrap();
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert!(std::io::BufRead::read_line(&mut reader, &mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        worker.join().unwrap().unwrap();
+        (response, result["result"].as_str().unwrap().to_owned())
+    };
+    let expect = |tx: &Transaction, enabled, code, result: &str| {
+        let (status, actual) = submit(tx, enabled);
+        assert_eq!(
+            status
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap(),
+            code
+        );
+        assert_eq!(actual, result);
+    };
+    let tx = signed("payment", 25, &state.manifest);
+    expect(&tx, false, 405, "method_not_allowed");
+    let mut invalid = tx.clone();
+    invalid.amount += 1;
+    expect(&invalid, true, 422, "transaction_rejected");
+    let mut foreign = state.manifest.clone();
+    foreign.genesis_hash = "foreign-genesis".into();
+    expect(
+        &signed("foreign", 25, &foreign),
+        true,
+        422,
+        "transaction_rejected",
+    );
+    expect(
+        &signed("too-much", 101, &state.manifest),
+        true,
+        422,
+        "transaction_rejected",
+    );
+    assert!(storage::load_state(&data).unwrap().mempool.is_empty());
+    expect(&tx, true, 202, "accepted");
+    assert_eq!(
+        storage::load_state(&data).unwrap().mempool,
+        std::slice::from_ref(&tx)
+    );
+    expect(&tx, true, 200, "already_pending");
+    let (address, worker) = start_server(true);
+    let retry =
+        crate::https_status::submit_transfer(address, "server.test", &path("trusted.pem"), &tx);
+    worker.join().unwrap().unwrap();
+    assert_eq!(
+        retry.unwrap(),
+        crate::https_status::TransferSubmission::AlreadyPending
+    );
+    expect(
+        &signed("payment", 26, &state.manifest),
+        true,
+        409,
+        "id_conflict",
+    );
+    commands::cmd_propose_block(&data, 150, 0, false, None).unwrap();
+    let persisted = storage::load_state(&data).unwrap();
+    assert!(persisted.mempool.is_empty());
+    assert_eq!(persisted.chain[1].transactions, [tx]);
+    assert_eq!(
+        persisted
+            .blockchain()
+            .unwrap()
+            .account(&recipient)
+            .unwrap()
+            .balance,
+        25
+    );
+}
+
+#[test]
+#[ignore = "requires OpenSSL to generate ephemeral test certificates"]
+fn https_status_accepts_clients_without_a_certificate_and_verifies_server_identity() {
+    let fixtures = Fixtures::new();
+    fixtures.root("trusted");
+    fixtures.root("foreign");
+    fixtures.issue("server", "serverAuth", "1");
+    let path = |name| fixtures.0.join(name);
+    let data = path("node");
+    tests::init_validator(&data, "status-node", "status-cert");
+    let config = tls::https_server_config(&path("server.pem"), &path("server.key")).unwrap();
+
+    let with_status_server = |name, ca, page: Option<(usize, usize)>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Arc::clone(&config);
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+                false,
+            )
+        });
+        let response = match page {
+            Some((start, limit)) => {
+                crate::https_status::fetch_blocks(address, name, &path(ca), start, limit)
+            }
+            None => crate::https_status::fetch(address, name, &path(ca)),
+        };
+        (response, worker.join().unwrap())
+    };
+
+    let (response, server) = with_status_server("server.test", "trusted.pem", None);
+    server.unwrap();
+    assert!(
+        matches!(response.unwrap(), NetResponse::Status { node_id, height: 0, .. } if node_id == "status-node")
+    );
+    assert!(
+        with_status_server("wrong.test", "trusted.pem", None)
+            .0
+            .is_err()
+    );
+    assert!(
+        with_status_server("server.test", "foreign.pem", None)
+            .0
+            .is_err()
+    );
+
+    let fetch_verified = |manifest: &crate::NetworkManifest| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Arc::clone(&config);
+        let data = data.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            crate::https_status::handle_client(
+                &data,
+                socket,
+                config,
+                Instant::now() + NETWORK_TIMEOUT,
+                false,
+            )
+            .unwrap();
+        });
+        let chain = crate::https_status::fetch_verified_chain(
+            address,
+            "server.test",
+            &path("trusted.pem"),
+            manifest,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        chain
+    };
+    let initial = crate::load_state(&data).unwrap();
+    let genesis = fetch_verified(&initial.manifest);
+    let profile = path("wallet-profile");
+    genesis.save_checkpoint(&profile).unwrap();
+    crate::commands::cmd_propose_block(&data, 150, 0, true, None).unwrap();
+    let extended = fetch_verified(&initial.manifest);
+    assert_eq!(extended.chain().height(), 1);
+    extended.save_checkpoint(&profile).unwrap();
+    assert!(
+        genesis
+            .save_checkpoint(&profile)
+            .unwrap_err()
+            .contains("shorter or divergent")
+    );
+    extended.save_checkpoint(&profile).unwrap();
+    assert!(extended.check_update_from(&genesis).is_ok());
+    assert!(
+        genesis
+            .check_update_from(&extended)
+            .unwrap_err()
+            .contains("shorter or divergent")
+    );
+
+    let (first, server) = with_status_server("server.test", "trusted.pem", Some((0, 1)));
+    server.unwrap();
+    let NetResponse::Chain {
+        blocks,
+        chain_height: 1,
+        next_start: Some(1),
+        tip_hash,
+        ..
+    } = first.unwrap()
+    else {
+        panic!("expected the first page with a continuation cursor");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].header.index, 0);
+    let (last, server) = with_status_server("server.test", "trusted.pem", Some((1, 1)));
+    server.unwrap();
+    let NetResponse::Chain {
+        blocks,
+        chain_height: 1,
+        next_start: None,
+        ..
+    } = last.unwrap()
+    else {
+        panic!("expected the final page");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, tip_hash);
+
+    for (page, expected) in [((0, 0), "400"), ((2, 1), "404")] {
+        let (response, server) = with_status_server("server.test", "trusted.pem", Some(page));
+        server.unwrap();
+        assert!(response.unwrap_err().to_string().contains(expected));
+    }
 }
 
 #[test]
