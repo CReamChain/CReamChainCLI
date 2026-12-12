@@ -61,7 +61,21 @@ cargo run --locked -- --data-dir .creamchain verify
 
 Для новой сети передайте каждой ноде при `init` один и тот же файл `--allocations-file allocations.json`, одинаковые `--network-id` и `--chain-id` и общий доверенный application CA. Файл содержит JSON-массив объектов с полями `account` (64 строчных hex-символа публичного ключа Ed25519) и `amount` (положительное целое число в минимальных единицах). При инициализации адреса сортируются, дубли и переполнение суммы `u64` отклоняются. Manifest v2 закрепляет это распределение в genesis. Без этого флага `init` создаёт цепочку v1 с подписанными записями.
 
-Подписывайте перевод через `Transaction::sign_transfer(&manifest, &key)` и передавайте его поля в `submit-tx`. Подпись v2 связывает `id`, `from`, `to`, `amount` и `nonce` с `network_id`, `chain_id` и `genesis_hash`. Первый nonce отправителя равен 1. Mempool допускает одну ожидающую операцию на отправителя. Wallet читает подтверждённый баланс и последний nonce через `VerifiedChain::chain().account(address)` после проверки HTTPS-истории. Для неизвестного счёта в v2 возвращаются нули, для v1 возвращается `None`. Публичный HTTPS-приём переводов запланирован отдельно.
+Подписывайте перевод через `Transaction::sign_transfer(&manifest, &key)` и передавайте его поля в `submit-tx`. Подпись v2 связывает `id`, `from`, `to`, `amount` и `nonce` с `network_id`, `chain_id` и `genesis_hash`. Первый nonce отправителя равен 1. Mempool допускает одну ожидающую операцию на отправителя. Wallet читает подтверждённый баланс и последний nonce через `VerifiedChain::chain().account(address)` после проверки HTTPS-истории. Для неизвестного счёта в v2 возвращаются нули, для v1 возвращается `None`.
+
+Для HTTPS-приёма запустите отдельный слушатель на валидаторе с manifest v2: `creamchain_cli --data-dir <data> serve-status --listen <address:port> --tls-cert <server.pem> --tls-key <server.key> --accept-transfers`. За пределами localhost используйте адрес, доступный Wallet. Wallet доверяет публичному сертификату транспортного CA и проверяет DNS-имя или IP в SAN сертификата сервера. Клиентский сертификат для этого API не требуется. Межузловой трафик использует mTLS, слушатели наблюдателей остаются только для чтения.
+
+`POST /v1/transactions` принимает JSON-объект `Transaction` с полями `id`, `from`, `to`, `amount`, `nonce`, `signature`. Используйте `Content-Type: application/json` и один `Content-Length` в байтах, до 64 KiB. Ответ содержит JSON-поле `result`.
+
+| HTTP | `result` | Значение |
+| --- | --- | --- |
+| 202 | `accepted` | Перевод сохранён в mempool валидатора. |
+| 200 | `already_pending` | Тот же перевод уже ожидает включения. |
+| 409 | `id_conflict` | В mempool уже есть другой перевод с этим ID. |
+| 422 | `transaction_rejected` | Перевод отклонён по правилам сети или mempool. |
+| 503 | `submission_unavailable` | Валидатор или хранилище недоступны для приёма. |
+
+При сетевом таймауте результат неизвестен. Повторите отправку того же подписанного перевода. Если перевод уже попал в блок, проверяйте его по подтверждённой истории. Ответ о приёме говорит только о состоянии mempool.
 
 ### Docker-сценарий
 
@@ -135,7 +149,21 @@ Do not use `--provision-local-ca` for a production validator. Normal initializat
 
 Initialize each node in the new network with the same `--allocations-file allocations.json`, `--network-id`, `--chain-id`, and trusted application CA. The allocation file is a JSON array of objects with `account` (a 64-character lowercase hex Ed25519 public key) and `amount` (a positive integer in the smallest units). Initialization sorts the addresses and rejects duplicates and a total that would overflow `u64`. Manifest v2 commits the distribution to genesis. Without this flag, `init` creates a v1 signed-record chain.
 
-Use `Transaction::sign_transfer(&manifest, &key)` to sign a transfer and pass its fields to `submit-tx`. The v2 signature binds `id`, `from`, `to`, `amount`, and `nonce` to `network_id`, `chain_id`, and `genesis_hash`. The sender's first nonce is 1. The mempool permits one pending transfer per sender. Wallet can read the confirmed balance and last nonce through `VerifiedChain::chain().account(address)` after verifying the HTTPS history. An unknown account returns zeros in v2, and v1 returns `None`. Public HTTPS transfer submission is planned separately.
+Use `Transaction::sign_transfer(&manifest, &key)` to sign a transfer and pass its fields to `submit-tx`. The v2 signature binds `id`, `from`, `to`, `amount`, and `nonce` to `network_id`, `chain_id`, and `genesis_hash`. The sender's first nonce is 1. The mempool permits one pending transfer per sender. Wallet can read the confirmed balance and last nonce through `VerifiedChain::chain().account(address)` after verifying the HTTPS history. An unknown account returns zeros in v2, and v1 returns `None`.
+
+To enable HTTPS submission, run a separate listener on the validator with a v2 manifest: `creamchain_cli --data-dir <data> serve-status --listen <address:port> --tls-cert <server.pem> --tls-key <server.key> --accept-transfers`. Choose an address reachable from Wallet if it runs on another host. Wallet trusts the public transport CA certificate and verifies the server certificate's DNS name or IP SAN. This API requires no client certificate. Peer traffic continues to use mTLS, and observer listeners remain read-only.
+
+`POST /v1/transactions` accepts a JSON `Transaction` object with `id`, `from`, `to`, `amount`, `nonce`, and `signature`. Send `Content-Type: application/json` and a single `Content-Length` in bytes, up to 64 KiB. The response has a JSON `result` field.
+
+| HTTP | `result` | Meaning |
+| --- | --- | --- |
+| 202 | `accepted` | The validator saved the transfer in its mempool. |
+| 200 | `already_pending` | The identical transfer is already pending. |
+| 409 | `id_conflict` | The mempool contains a different transfer with this ID. |
+| 422 | `transaction_rejected` | The transfer violated a chain or mempool rule. |
+| 503 | `submission_unavailable` | The validator or its storage cannot accept a transfer. |
+
+A network timeout leaves the outcome unknown. Retry with the same signed transfer. Check confirmed history if the transfer may already be in a block. Acceptance reports mempool persistence.
 
 ### Docker scenario
 

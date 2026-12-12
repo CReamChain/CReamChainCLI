@@ -365,7 +365,7 @@ impl ConnectionRateLimiter {
 enum Service {
     Node(PathBuf),
     Ca(Arc<[u8]>),
-    HttpStatus(PathBuf),
+    HttpStatus(PathBuf, bool),
 }
 
 type ClientJob = (
@@ -388,12 +388,15 @@ fn client_worker(receiver: Arc<Mutex<Receiver<ClientJob>>>) {
             Ok((service, stream, config, slot_returner)) => {
                 let result = match service {
                     Service::Node(data_dir) => handle_client_transport(&data_dir, stream, config),
-                    Service::HttpStatus(data_dir) => crate::https_status::handle_client(
-                        &data_dir,
-                        stream,
-                        config.expect("HTTPS TLS config"),
-                        Instant::now() + NETWORK_TIMEOUT,
-                    ),
+                    Service::HttpStatus(data_dir, accept_transfers) => {
+                        crate::https_status::handle_client(
+                            &data_dir,
+                            stream,
+                            config.expect("HTTPS TLS config"),
+                            Instant::now() + NETWORK_TIMEOUT,
+                            accept_transfers,
+                        )
+                    }
                     Service::Ca(response) => handle_ca_client(
                         stream,
                         config.expect("CA TLS config"),
@@ -431,8 +434,13 @@ pub(crate) fn serve_https_status(
     data_dir: &Path,
     listen: &str,
     config: Arc<rustls::ServerConfig>,
+    accept_transfers: bool,
 ) -> Result<String, CommandError> {
-    serve_service(Service::HttpStatus(data_dir.to_path_buf()), listen, config)
+    serve_service(
+        Service::HttpStatus(data_dir.to_path_buf(), accept_transfers),
+        listen,
+        config,
+    )
 }
 
 fn serve_service(
@@ -454,7 +462,7 @@ fn serve_service(
     let name = match &service {
         Service::Node(_) => "mTLS node",
         Service::Ca(_) => "mTLS CA service",
-        Service::HttpStatus(_) => "HTTPS status",
+        Service::HttpStatus(..) => "HTTPS Wallet API",
     };
     println!("CReamChain {name} listening on {listen}");
     for stream in listener.incoming() {
@@ -703,7 +711,40 @@ fn current_unix_time() -> Result<u64, CommandError> {
         .as_secs())
 }
 
+pub(crate) enum Submission {
+    Accepted(usize),
+    Pending,
+    Conflict,
+    Unavailable,
+}
+
+pub(crate) fn wallet_validator(state: &storage::NodeState) -> bool {
+    state.node.role == NodeRole::AuthorizedValidator && state.manifest.allocations.is_some()
+}
+
 fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, CommandError> {
+    let id = tx.id.clone();
+    match admit_transaction(data_dir, tx, false)? {
+        Submission::Accepted(count) => {
+            Ok(format!("Transaction '{id}' accepted (mempool: {count})"))
+        }
+        Submission::Pending => Ok(format!(
+            "Transaction '{id}' already in mempool (idempotent)"
+        )),
+        Submission::Conflict => Err(CommandError::InvalidInput(format!(
+            "transaction id '{id}' already exists with different contents"
+        ))),
+        Submission::Unavailable => {
+            unreachable!("peer submission does not require a Wallet validator")
+        }
+    }
+}
+
+pub(crate) fn admit_transaction(
+    data_dir: &Path,
+    tx: Transaction,
+    require_wallet_validator: bool,
+) -> Result<Submission, CommandError> {
     if tx.id.trim().is_empty() || tx.from.trim().is_empty() || tx.to.trim().is_empty() {
         return Err(CommandError::InvalidInput(
             "id/from/to must not be empty".into(),
@@ -713,29 +754,21 @@ fn submit_tx_internal(data_dir: &Path, tx: Transaction) -> Result<String, Comman
         .map_err(CommandError::InvalidInput)?;
     let _lock = storage::StateLock::acquire(data_dir)?;
     let mut state = storage::load_state_unlocked(data_dir)?;
+    if require_wallet_validator && !wallet_validator(&state) {
+        return Ok(Submission::Unavailable);
+    }
     if let Some(existing) = state.mempool.iter().find(|existing| existing.id == tx.id) {
-        if existing == &tx {
-            return Ok(format!(
-                "Transaction '{}' already in mempool (idempotent)",
-                tx.id
-            ));
-        }
-        return Err(CommandError::InvalidInput(format!(
-            "transaction id '{}' already exists with different contents",
-            tx.id
-        )));
+        return Ok(if existing == &tx {
+            Submission::Pending
+        } else {
+            Submission::Conflict
+        });
     }
     state.validate_pending_addition(&tx)?;
-    let id = tx.id.clone();
     storage::validate_mempool_addition(&state.mempool, &tx).map_err(CommandError::InvalidInput)?;
     state.mempool.push(tx);
     storage::save_state_unlocked(data_dir, &state)?;
-    drop(_lock);
-    Ok(format!(
-        "Transaction '{}' accepted (mempool: {})",
-        id,
-        state.mempool.len()
-    ))
+    Ok(Submission::Accepted(state.mempool.len()))
 }
 
 fn push_block_internal(
@@ -1146,7 +1179,12 @@ mod tests {
         commands::cmd_init(dir, validator_args(node_id, serial, network_id, chain_id)).unwrap();
     }
 
-    fn validator_args(node_id: &str, serial: &str, network_id: &str, chain_id: &str) -> InitArgs {
+    pub(super) fn validator_args(
+        node_id: &str,
+        serial: &str,
+        network_id: &str,
+        chain_id: &str,
+    ) -> InitArgs {
         InitArgs {
             trusted_ca_id: "local-ca".into(),
             trusted_ca_public_key: None,

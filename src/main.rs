@@ -103,7 +103,7 @@ enum Commands {
         #[command(flatten)]
         tls: TlsArgs,
     },
-    /// Serve read-only node status and paged blocks over HTTPS without client certificates
+    /// Serve node status and paged blocks over HTTPS without client certificates
     ServeStatus {
         #[arg(long, default_value = "127.0.0.1:7443")]
         listen: String,
@@ -111,6 +111,9 @@ enum Commands {
         tls_cert: PathBuf,
         #[arg(long)]
         tls_key: PathBuf,
+        /// Enable signed transfer submission on an account-enabled validator
+        #[arg(long)]
+        accept_transfers: bool,
     },
     /// Serve a signed revocation list over mTLS (no signing key required)
     CaServe {
@@ -307,7 +310,14 @@ fn run(cli: Cli) -> Result<String, CommandError> {
             listen,
             tls_cert,
             tls_key,
-        } => creamchain_cli::https_status::serve(&cli.data_dir, &listen, &tls_cert, &tls_key),
+            accept_transfers,
+        } => creamchain_cli::https_status::serve_api(
+            &cli.data_dir,
+            &listen,
+            &tls_cert,
+            &tls_key,
+            accept_transfers,
+        ),
         Commands::CaServe {
             listen,
             revocation_list_file,

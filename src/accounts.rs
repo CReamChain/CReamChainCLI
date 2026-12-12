@@ -36,6 +36,10 @@ pub(crate) fn account_key(address: &str) -> Result<ed25519_dalek::VerifyingKey, 
     Ok(key)
 }
 
+pub fn validate_account_address(address: &str) -> Result<(), String> {
+    account_key(address).map(|_| ())
+}
+
 impl Accounts {
     pub(crate) fn new(allocations: &[Allocation]) -> Self {
         Self {

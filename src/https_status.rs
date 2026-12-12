@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 const STATUS_PATH: &str = "/v1/status";
 const BLOCKS_PATH: &str = "/v1/blocks";
+const TRANSACTIONS_PATH: &str = "/v1/transactions";
 const MAX_HEADERS: usize = 8192;
 const MAX_STATUS_BODY: usize = 8192;
 
@@ -21,8 +22,23 @@ pub fn serve(
     cert: &Path,
     key: &Path,
 ) -> Result<String, CommandError> {
+    serve_api(data_dir, listen, cert, key, false)
+}
+
+pub fn serve_api(
+    data_dir: &Path,
+    listen: &str,
+    cert: &Path,
+    key: &Path,
+    accept_transfers: bool,
+) -> Result<String, CommandError> {
+    if accept_transfers && !network::wallet_validator(&crate::storage::load_state(data_dir)?) {
+        return Err(http_error(
+            "transfer submission requires an account-enabled validator",
+        ));
+    }
     let config = tls::https_server_config(cert, key).map_err(http_error)?;
-    network::serve_https_status(data_dir, listen, config)
+    network::serve_https_status(data_dir, listen, config, accept_transfers)
 }
 
 pub(crate) fn handle_client(
@@ -30,11 +46,17 @@ pub(crate) fn handle_client(
     socket: TcpStream,
     config: Arc<rustls::ServerConfig>,
     deadline: Instant,
+    accept_transfers: bool,
 ) -> Result<(), CommandError> {
     let mut stream = tls::server_stream(socket, config, deadline).map_err(http_error)?;
-    let headers = read_headers(&mut BufReader::new(&mut stream)).map_err(http_error)?;
-    let request = headers.split("\r\n").next().unwrap_or_default();
+    let mut reader = BufReader::new(&mut stream);
+    let headers = read_headers(&mut reader).map_err(http_error)?;
+    let mut lines = headers.trim_end_matches("\r\n\r\n").split("\r\n");
+    let request = lines.next().unwrap_or_default();
     let (status, body) = match request.split(' ').collect::<Vec<_>>().as_slice() {
+        ["POST", TRANSACTIONS_PATH, "HTTP/1.0" | "HTTP/1.1"] if accept_transfers => {
+            transfer_response(data_dir, lines, &mut reader)
+        }
         ["GET", STATUS_PATH, "HTTP/1.0" | "HTTP/1.1"] => match network::node_status(data_dir) {
             response @ NetResponse::Status { .. } => {
                 let body = serde_json::to_vec(&response).map_err(http_error)?;
@@ -54,10 +76,9 @@ pub(crate) fn handle_client(
         ["GET", _, "HTTP/1.0" | "HTTP/1.1"] => {
             ("404 Not Found", br#"{"error":"not found"}"#.to_vec())
         }
-        [_, _, "HTTP/1.0" | "HTTP/1.1"] => (
-            "405 Method Not Allowed",
-            br#"{"error":"only GET is supported"}"#.to_vec(),
-        ),
+        [_, _, "HTTP/1.0" | "HTTP/1.1"] => {
+            transfer_status("405 Method Not Allowed", "method_not_allowed")
+        }
         _ => (
             "400 Bad Request",
             br#"{"error":"invalid request"}"#.to_vec(),
@@ -70,6 +91,81 @@ pub(crate) fn handle_client(
     .into_bytes();
     reply.extend(body);
     network::write_bounded(&mut stream, &reply, deadline).map_err(http_error)
+}
+
+fn transfer_response<'a>(
+    data_dir: &Path,
+    headers: impl Iterator<Item = &'a str>,
+    reader: &mut impl Read,
+) -> (&'static str, Vec<u8>) {
+    let mut length = None;
+    let mut content_type = None;
+    for line in headers {
+        let Some((key, value)) = line.split_once(':') else {
+            return transfer_status("400 Bad Request", "invalid_headers");
+        };
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return transfer_status("400 Bad Request", "invalid_headers");
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return transfer_status("400 Bad Request", "invalid_content_length");
+            }
+            length = Some(value.parse::<usize>().unwrap_or(usize::MAX));
+        } else if key.eq_ignore_ascii_case("content-type") {
+            if content_type.replace(value.trim()).is_some() {
+                return transfer_status("400 Bad Request", "invalid_headers");
+            }
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            return transfer_status("400 Bad Request", "unsupported_transfer_encoding");
+        }
+    }
+    let Some(length) = length else {
+        return transfer_status("411 Length Required", "content_length_required");
+    };
+    if length > crate::limits::MAX_TRANSACTION_BYTES {
+        return transfer_status("413 Content Too Large", "body_too_large");
+    }
+    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case("application/json")) {
+        return transfer_status("415 Unsupported Media Type", "json_required");
+    }
+    let mut body = vec![0; length];
+    if let Err(error) = reader.read_exact(&mut body) {
+        return match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                transfer_status("408 Request Timeout", "request_timeout")
+            }
+            _ => transfer_status("400 Bad Request", "incomplete_body"),
+        };
+    }
+    let Ok(transaction) = serde_json::from_slice::<crate::Transaction>(&body) else {
+        return transfer_status("400 Bad Request", "invalid_transaction_json");
+    };
+    match network::admit_transaction(data_dir, transaction, true) {
+        Ok(network::Submission::Accepted(_)) => transfer_status("202 Accepted", "accepted"),
+        Ok(network::Submission::Pending) => transfer_status("200 OK", "already_pending"),
+        Ok(network::Submission::Conflict) => transfer_status("409 Conflict", "id_conflict"),
+        Ok(network::Submission::Unavailable) | Err(CommandError::Storage(_)) => {
+            transfer_status("503 Service Unavailable", "submission_unavailable")
+        }
+        Err(CommandError::Chain(_) | CommandError::InvalidInput(_)) => {
+            transfer_status("422 Unprocessable Content", "transaction_rejected")
+        }
+    }
+}
+
+fn transfer_status(status: &'static str, result: &str) -> (&'static str, Vec<u8>) {
+    (
+        status,
+        serde_json::json!({"result": result})
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 fn unavailable() -> (&'static str, Vec<u8>) {
@@ -250,6 +346,62 @@ fn fetch_response(
     target: &str,
     max_body: usize,
 ) -> Result<NetResponse, CommandError> {
+    let (status, body) = request_json(address, server_name, ca, target, None, max_body)?;
+    if status != 200 {
+        return Err(http_error(format!("unexpected status response: {status}")));
+    }
+    serde_json::from_slice(&body).map_err(http_error)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TransferSubmission {
+    Accepted,
+    AlreadyPending,
+    Rejected,
+}
+
+/// Submit an already signed transfer. An error leaves the submission outcome unknown.
+pub fn submit_transfer(
+    address: SocketAddr,
+    server_name: &str,
+    ca: &Path,
+    transaction: &crate::Transaction,
+) -> Result<TransferSubmission, CommandError> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        result: String,
+    }
+    let body = serde_json::to_vec(transaction).map_err(http_error)?;
+    if body.len() > crate::limits::MAX_TRANSACTION_BYTES {
+        return Err(http_error("transaction exceeds the HTTPS body limit"));
+    }
+    let (status, reply) = request_json(
+        address,
+        server_name,
+        ca,
+        TRANSACTIONS_PATH,
+        Some(&body),
+        MAX_STATUS_BODY,
+    )?;
+    let reply: Reply = serde_json::from_slice(&reply).map_err(http_error)?;
+    match (status, reply.result.as_str()) {
+        (202, "accepted") => Ok(TransferSubmission::Accepted),
+        (200, "already_pending") => Ok(TransferSubmission::AlreadyPending),
+        (409, "id_conflict") | (422, "transaction_rejected") => Ok(TransferSubmission::Rejected),
+        _ => Err(http_error(format!(
+            "unexpected transfer response: HTTP {status}"
+        ))),
+    }
+}
+
+fn request_json(
+    address: SocketAddr,
+    server_name: &str,
+    ca: &Path,
+    target: &str,
+    body: Option<&[u8]>,
+    max_body: usize,
+) -> Result<(u16, Vec<u8>), CommandError> {
     let name = network::tls_server_name(&address.to_string(), Some(server_name))?;
     let config = tls::https_client_config(ca).map_err(http_error)?;
     let timeout = Duration::from_secs(5);
@@ -260,18 +412,35 @@ fn fetch_response(
         Ok(_) => format!("[{server_name}]"),
         Err(_) => server_name.to_owned(),
     };
-    let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let mut request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n",
         address.port()
     );
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
     network::write_bounded(&mut stream, request.as_bytes(), deadline).map_err(http_error)?;
+    if let Some(body) = body {
+        network::write_bounded(&mut stream, body, deadline).map_err(http_error)?;
+    }
     let mut reader = BufReader::new(stream);
     let headers = read_headers(&mut reader).map_err(http_error)?;
     let mut lines = headers.split("\r\n");
     let status = lines.next().unwrap_or_default();
-    if !matches!(status.split(' ').nth(1), Some("200")) {
-        return Err(http_error(format!("unexpected status response: {status}")));
-    }
+    let (version, rest) = status
+        .split_once(' ')
+        .ok_or_else(|| http_error("invalid HTTP status"))?;
+    let code = rest.split(' ').next().unwrap_or_default();
+    let status = code
+        .parse::<u16>()
+        .ok()
+        .filter(|_| matches!(version, "HTTP/1.0" | "HTTP/1.1") && code.len() == 3)
+        .ok_or_else(|| http_error("invalid HTTP status"))?;
     let mut lengths = lines.filter_map(|line| {
         let (key, value) = line.split_once(':')?;
         key.eq_ignore_ascii_case("content-length")
@@ -284,7 +453,7 @@ fn fetch_response(
         .ok_or_else(|| http_error("missing or invalid Content-Length"))?;
     let mut body = vec![0; length];
     reader.read_exact(&mut body).map_err(http_error)?;
-    serde_json::from_slice(&body).map_err(http_error)
+    Ok((status, body))
 }
 
 fn read_headers(reader: &mut impl BufRead) -> io::Result<String> {
@@ -311,6 +480,27 @@ mod tests {
     use super::*;
     use crate::crypto::{generate_signing_key, verifying_key_to_hex};
     use crate::{Block, RevocationList};
+
+    #[test]
+    fn transfer_request_requires_bounded_json_body() {
+        let too_large = format!(
+            "Content-Length: {}",
+            crate::limits::MAX_TRANSACTION_BYTES + 1
+        );
+        for (headers, expected) in [
+            (vec!["Content-Type: application/json"], "411"),
+            (vec!["Content-Type: application/json", &too_large], "413"),
+            (vec!["Content-Type: text/plain", "Content-Length: 2"], "415"),
+            (
+                vec!["Content-Type: application/json", "Content-Length: 2"],
+                "400",
+            ),
+        ] {
+            let (status, _) =
+                transfer_response(Path::new("unused"), headers.into_iter(), &mut &b""[..]);
+            assert!(status.starts_with(expected), "{status}");
+        }
+    }
 
     #[test]
     fn verified_chain_update_rejects_revocation_rollback_at_same_height() {
