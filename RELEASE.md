@@ -6,32 +6,32 @@ This document describes the CReamChainCLI release and maintenance workflow.
 
 - `master` - stable published line.
 - `dev` - integration line for the next release.
-- `release/0.1.1` - previous 0.1.1 maintenance line.
-- `release-0.1.2` - stabilization branch created from published `master` after the 0.1.2 release.
-- `fix/0.1.1-*` and `fix/0.1.2-*` - maintenance branches for their respective release lines.
+- `release/0.1.1` - previous 0.1.1 release line.
+- `release/0.1.2` - current 0.1.2 release line.
+- `fix/0.1.1-*` and `fix/0.1.2-*` - maintenance branches for their respective releases.
 - Task branches are based on the current `dev` or the relevant maintenance line.
 
 Use Pull Requests and required CI. Do not push directly to `master` or `dev`. Protect both branches with required CI checks and review.
 
-## Preparing 0.1.2
+## Preparing a release
 
-1. Confirm that `dev` contains the agreed account-state and transfer scope and that the working tree is clean.
-2. Update `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and release notes to `0.1.2` on an approved task branch.
-3. Run the full CI-equivalent checks locally and verify compatibility with the Wallet integration APIs.
-4. Open a PR to `master`; wait for required checks, review, and user-confirmed merge.
-5. Synchronize the released commit into `dev` through a separate PR. Do not push or merge directly into either protected branch.
-6. After both PRs are merged, create and push a GPG-signed annotated `v0.1.2` tag on the actual release commit in `master`, then publish the GitHub Release.
-7. Create `release-0.1.2` from the published `master` commit and push it as a separate stabilization branch.
-8. Pin CReamWallet to the immutable CLI 0.1.2 revision or tag and verify a clean build without a sibling checkout.
+1. Confirm that `dev` contains the agreed release scope and that the working tree is clean.
+2. Create `release/<version>` from the current `dev` and keep it after publication for maintenance.
+3. Update `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and release notes on the release branch. Record the release-branch creation date in the version's changelog heading.
+4. Run the full CI-equivalent checks locally and verify integrations against the exact dependency revisions.
+5. Open a PR from `release/<version>` to `master`; wait for checks, review, and user-confirmed merge.
+6. Create and push a GPG-signed annotated `v<version>` tag on the merge commit in `master`, then publish the GitHub Release.
+7. The user opens a separate PR from `master` to `dev` to retain the published release in the integration line.
+8. Keep `release/<version>` until the user explicitly decides to delete it.
 
 ## Maintenance fixes
 
 For a bug found after release:
 
-1. Create `fix/0.1.2-<short-name>` from `release-0.1.2`.
+1. Create `fix/<version>-<short-name>` from `release/<version>`.
 2. Add or update a regression test.
 3. Run the required CI checks and document security or protocol impact.
-4. Open a PR to `release-0.1.2`.
+4. Open a PR to `release/<version>`.
 5. Port the fix to `dev` through a separate PR when applicable.
 
 Do not rewrite release history. All release commits and tags must be GPG-signed according to the workspace policy.

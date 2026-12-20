@@ -96,7 +96,7 @@ docker compose up --build
 
 - `master` - стабильная опубликованная линия.
 - `dev` - интеграционная линия следующей версии.
-- `release-0.1.2` - стабилизация релиза 0.1.2 от опубликованного `master`.
+- `release/0.1.2` - maintenance-ветка опубликованной версии 0.1.2; новые релизы выпускаются по workflow из `RELEASE.md`.
 - `fix/0.1.2-*` - исправления линии 0.1.2 после выпуска.
 - `release/0.1.1` и `fix/0.1.1-*` сохраняют предыдущую maintenance-линию.
 - Новая задача создаётся отдельной веткой от актуального `dev` или соответствующей release-ветки.
@@ -192,10 +192,11 @@ docker compose up --build
 
 - `master` is the stable published line.
 - `dev` is the integration line for the next version.
-- `release-0.1.2` is the stabilization line based on published `master`.
+- `release/0.1.2` maintains the published 0.1.2 line. Prepare later releases according to `RELEASE.md`.
 - `fix/0.1.2-*` contains maintenance fixes for 0.1.2 after release.
 - `release/0.1.1` and `fix/0.1.1-*` remain the previous maintenance line.
 - Create task branches from the current `dev` or the corresponding release branch.
+- Release branches use `release/<version>`, are created from `dev`, and stay until the user approves deletion. Release PRs target `master`; after merge, tag that merge commit and publish the release. The user then opens a separate PR from `master` to `dev`.
 - Use Pull Requests and required CI before merging.
 
 Protect `master` and `dev` with GitHub branch protection: required CI, review, and no direct pushes.

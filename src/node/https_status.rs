@@ -3,6 +3,7 @@ use crate::network::{self, NetResponse};
 use crate::tls;
 use crate::{Blockchain, NetworkManifest};
 
+#[path = "https_status/checkpoint.rs"]
 mod checkpoint;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
