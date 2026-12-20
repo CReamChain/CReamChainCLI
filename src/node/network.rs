@@ -1124,6 +1124,7 @@ pub fn cmd_broadcast_block(
 }
 
 #[cfg(test)]
+#[path = "network/mtls_tests.rs"]
 mod mtls_tests;
 
 #[cfg(test)]
